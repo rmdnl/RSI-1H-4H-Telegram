@@ -18,6 +18,11 @@ import sys
 import time
 from pathlib import Path
 
+MIN_PYTHON = (3, 10)  # syarat requests >= 2.33
+if sys.version_info < MIN_PYTHON:  # dicek sebelum import requests
+    sys.exit("Bot ini butuh Python %d.%d atau lebih baru, yang dipakai %d.%d.%d"
+             % (MIN_PYTHON + sys.version_info[:3]))
+
 import requests
 
 BASE_DIR = Path(__file__).resolve().parent

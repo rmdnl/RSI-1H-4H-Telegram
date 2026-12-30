@@ -39,7 +39,7 @@ Harga: 612.4 USDT
 
 ## Kebutuhan
 
-- Python 3.8 atau lebih baru
+- Python 3.10 atau lebih baru (Ubuntu 22.04 ke atas sudah memenuhi)
 - Bot Telegram (token dan chat ID)
 - Opsional tetapi disarankan: [Demo API key CoinGecko](https://www.coingecko.com/en/api/pricing) (gratis)
 
@@ -67,7 +67,7 @@ cd rsi-bot
 
 ```bash
 python3 -m venv venv
-venv/bin/pip install requests
+venv/bin/pip install -r requirements.txt
 ```
 
 ### 4. Isi konfigurasi
@@ -133,7 +133,7 @@ Status `active (running)` berarti bot sudah berjalan. Untuk mencoba tanpa servic
 Memperbarui ke versi terbaru:
 
 ```bash
-cd ~/rsi-bot && git pull && sudo systemctl restart rsi-bot
+cd ~/rsi-bot && git pull && venv/bin/pip install -r requirements.txt && sudo systemctl restart rsi-bot
 ```
 
 ## Cara kerja
@@ -164,6 +164,7 @@ Menurunkan `RANKING_INTERVAL` di bawah sekitar 600 detik dapat menghabiskan kuot
 | `Telegram menolak (HTTP 400)` atau `403` | Periksa chat ID, dan pastikan Anda sudah mengirim pesan ke bot |
 | `Gagal memperbarui ranking` dengan kode `429` | Isi `COINGECKO_API_KEY` atau perbesar `RANKING_INTERVAL` |
 | `⚠️ Bot RSI bermasalah` | Lihat penyebabnya di `journalctl -u rsi-bot -n 50`. Jika jaringan atau Telegram mati total, peringatan tidak bisa terkirim |
+| `Bot ini butuh Python 3.10` | Cek dengan `python3 --version`. Perbarui Python atau OS, lalu buat ulang venv dengan `rm -rf venv` dan ulangi langkah 3 |
 | `Konfigurasi ... tidak valid` | Perbaiki nilai tersebut di `.env`, komentar ditulis di baris terpisah |
 | Tidak ada notifikasi | Wajar jika tidak ada koin yang oversold. Cek dengan `--cek` |
 
