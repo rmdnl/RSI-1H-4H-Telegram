@@ -1,4 +1,3 @@
-
 # Rahasia
 .env
 .env.*
@@ -6,6 +5,8 @@
 # File runtime bot
 state.json
 state.tmp
+state.corrupt-*.json
+status.json
 *.log
 
 # Python
