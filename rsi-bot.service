@@ -1,0 +1,15 @@
+[Unit]
+Description=Bot notifikasi RSI Binance
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Ganti User dan path sesuai VPS
+User=ubuntu
+WorkingDirectory=/home/ubuntu/rsi-bot
+ExecStart=/home/ubuntu/rsi-bot/venv/bin/python rsi_bot.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
