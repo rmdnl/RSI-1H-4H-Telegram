@@ -29,7 +29,7 @@ Harga: 612.4 USDT
 
 - Daftar koin mengikuti ranking market cap dari CoinGecko, diperbarui tiap 15 menit
 - Stablecoin tidak dihitung dalam ranking dan tidak di-scan
-- Token wrapped/staking (WBTC, WBETH, STETH, WSTETH, WEETH, BNSOL) dikecualikan
+- Token wrapped/staking (WBTC, WBETH, STETH, WSTETH, WEETH, BNSOL) dan token emas XAUT dikecualikan
 - Koin tanpa pair USDT di Binance Spot diganti peringkat berikutnya
 - Maksimal satu notifikasi per koin, per timeframe, per candle (tetap berlaku setelah restart)
 - Menangani rate limit Binance (HTTP 429/418 dan header weight)
@@ -144,7 +144,7 @@ Setelah tahap 1 berjalan normal, buka `/etc/systemd/system/rsi-bot.service`, akt
 | `RANKING_INTERVAL` | `900` | Jeda pembaruan ranking dalam detik (minimal 300) |
 | `CLOSED_CANDLE_ONLY` | `false` | `true` = hanya menghitung candle yang sudah close |
 | `ERROR_ALERT` | `true` | Kirim peringatan jika bot bermasalah |
-| `EXCLUDE_SYMBOLS` | kosong | Koin tambahan yang dikecualikan, contoh `PAXG,XAUT` |
+| `EXCLUDE_SYMBOLS` | kosong | Koin tambahan yang dikecualikan, contoh `PAXG` |
 | `BINANCE_URL` | `https://data-api.binance.vision` | Endpoint data pasar publik Binance |
 
 ## Mengelola service

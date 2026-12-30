@@ -109,8 +109,8 @@ STABLE_SYMBOLS = {
     "USDT", "USDC", "FDUSD", "TUSD", "USDP", "DAI", "USDE", "USDS", "USD1", "PYUSD",
     "RLUSD", "USDD", "USDG", "BUSD", "BFUSD", "XUSD", "EUR", "EURI", "AEUR",
 }
-# Token wrapped/staking (duplikat koin induk) + tambahan dari .env
-EXCLUDE_SYMBOLS = {"WBTC", "WBETH", "STETH", "WSTETH", "WEETH", "BNSOL"} | {
+# Token wrapped/staking (duplikat koin induk), token emas XAUT, + tambahan dari .env
+EXCLUDE_SYMBOLS = {"WBTC", "WBETH", "STETH", "WSTETH", "WEETH", "BNSOL", "XAUT"} | {
     s.strip().upper() for s in os.getenv("EXCLUDE_SYMBOLS", "").split(",") if s.strip()
 }
 
