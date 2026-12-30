@@ -117,7 +117,12 @@ EXCLUDE_SYMBOLS = {"WBTC", "WBETH", "STETH", "WSTETH", "WEETH", "BNSOL"} | {
 log = logging.getLogger("rsi-bot")
 session = requests.Session()
 session.headers["User-Agent"] = "rsi-alert-bot/1.1"
-state_ok = True      # False jika state.json gagal ditulis
+state_ok = True      # False jika state.json gagal dibaca/ditulis
+state_locked = False # True jika file lama tidak boleh ditimpa
+state_notice = ""    # peringatan satu kali soal state.json rusak
+# Kesehatan pengiriman Telegram, terpisah dari kesehatan data pasar
+telegram = {"ok": None, "last_success": None, "failing_since": None,
+            "last_error": "", "outage": None}
 last_skipped = None  # agar koin yang dilewati hanya dicatat saat berubah
 verified_ids = set() # id CoinGecko yang harganya sudah cocok dengan Binance
 telegram_ready_at = 0.0  # waktu (monotonic) paling cepat untuk pesan berikutnya
@@ -262,27 +267,50 @@ def read_rsi(symbol, interval):
 # ---------------------------------------------------------------- Telegram
 
 def send_telegram(text):
-    """Kirim satu pesan dengan jeda antar pesan. False = belum terkirim."""
+    """Kirim satu pesan dan catat hasilnya. False = belum terkirim."""
+    error = deliver(text)
+    now = time.time()
+    if not error:
+        note_outage(now)
+        telegram.update(ok=True, last_success=now, failing_since=None, last_error="")
+        return True
+    telegram.update(ok=False, last_error=error)
+    telegram["failing_since"] = telegram["failing_since"] or now
+    return False
+
+
+def note_outage(now):
+    """Simpan gangguan panjang agar bisa dilaporkan setelah pengiriman pulih."""
+    since = telegram["failing_since"]
+    if since and now - since >= ERROR_ALERT_AFTER and not telegram["outage"]:
+        telegram["outage"] = (since, telegram["last_error"])
+
+
+def deliver(text):
+    """Kirim dengan jeda antar pesan. Kembalikan "" jika terkirim, selain itu penyebabnya."""
     global telegram_ready_at
     # Jangan log URL atau exception mentah: keduanya memuat token bot.
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text}
+    error = ""
     for attempt in range(3):
         delay = telegram_ready_at - time.monotonic()
         if delay > 60:  # diminta menunggu lama: jangan tahan scan, coba di siklus lain
-            return False
+            return "dibatasi Telegram (429)"
         if delay > 0:
             time.sleep(delay)
         try:
             r = session.post(url, json=payload, timeout=15)
         except requests.RequestException as e:
-            log.warning("Telegram tidak terjangkau: %s", type(e).__name__)
+            error = type(e).__name__
+            log.warning("Telegram tidak terjangkau: %s", error)
             time.sleep(2 ** attempt)
             continue
         finally:
             telegram_ready_at = time.monotonic() + TELEGRAM_GAP
         if r.status_code == 200:
-            return True
+            return ""
+        error = f"HTTP {r.status_code}"
         if r.status_code == 429:
             try:
                 wait = int(r.json()["parameters"]["retry_after"])
@@ -292,26 +320,63 @@ def send_telegram(text):
             telegram_ready_at = time.monotonic() + wait + 1
             continue
         log.error("Telegram menolak (HTTP %s): %s", r.status_code, r.text[:200])
-        return False
-    return False
+        return error
+    return error
 
 
 # ---------------------------------------------------------------- Scan
 
+def valid_entry(key, value):
+    return key.endswith(("USDT:1h", "USDT:4h")) and type(value) is int and value > 0
+
+
 def load_state():
+    """Baca state.json. File rusak dipindah ke cadangan, bukan ditimpa."""
+    global state_locked, state_notice, state_ok
     try:
-        state = json.loads(STATE_FILE.read_text())
-        return state if isinstance(state, dict) else {}
-    except (OSError, ValueError):
+        raw = STATE_FILE.read_bytes()
+    except FileNotFoundError:
+        return {}  # pertama kali dijalankan
+    except OSError as e:
+        state_locked, state_ok = True, False
+        log.error("%s tidak bisa dibaca, file tidak akan ditimpa: %s", STATE_FILE, e)
         return {}
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("isinya bukan objek JSON")
+        state = {k: v for k, v in data.items() if valid_entry(k, v)}
+        if len(state) == len(data):
+            return state
+        reason = f"{len(data) - len(state)} entri tidak valid"
+    except ValueError as e:  # termasuk JSON terpotong dan byte bukan UTF-8
+        state, reason = {}, str(e)
+
+    backup = STATE_FILE.with_name(f"state.corrupt-{time.strftime('%Y%m%d-%H%M%S')}.json")
+    try:
+        STATE_FILE.replace(backup)
+        saved = f"Cadangan: {backup.name}"
+    except OSError as e:
+        state_locked, state_ok = True, False
+        saved = f"Gagal membuat cadangan ({e.strerror}), file asli dibiarkan"
+    log.error("%s rusak: %s. %s", STATE_FILE, reason, saved)
+    state_notice = (f"⚠️ state.json rusak ({reason}). {saved}. "
+                    "Sinyal pada candle berjalan mungkin terkirim ulang.")
+    return state
 
 
 def save_state(state):
     """Gagal menulis tidak boleh mematikan bot: status tetap ada di memori."""
     global state_ok
+    if state_locked:
+        return
     try:
         tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state))
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+            f.flush()
+            os.fsync(f.fileno())  # cegah file kosong jika server mati mendadak
         tmp.replace(STATE_FILE)
         state_ok = True
     except OSError as e:
@@ -326,7 +391,7 @@ def fmt_price(value):
 def scan(universe, state):
     """Scan semua koin dan kirim alert. Maksimal 1 alert per koin per timeframe per candle.
 
-    Mengembalikan (jumlah_sinyal_baru, pesan_masalah_atau_None).
+    Mengembalikan (sinyal_baru, sinyal_terkirim, masalah_data_pasar_atau_None).
     """
     alerts = []  # (kunci_state, candle, teks)
     jobs = [(r, s, i, t) for r, s in universe for i, t in TIMEFRAMES]
@@ -351,16 +416,17 @@ def scan(universe, state):
                        f"RSI {RSI_PERIOD}: {value:.2f} (di bawah {threshold:g})\n"
                        f"Harga: {fmt_price(price)} USDT"))
 
+    sent = 0
     for i in range(0, len(alerts), 15):  # jaga di bawah 4096 karakter per pesan
         batch = alerts[i:i + 15]
         if not send_telegram("🔻 RSI OVERSOLD\n\n" + "\n\n".join(a[2] for a in batch)):
             break  # sisanya dicoba lagi pada scan berikutnya
         state.update({key: candle for key, candle, _ in batch})
         save_state(state)
-        log.info("%s alert terkirim", len(batch))
+        sent += len(batch)
 
     broken = streak >= MAX_FAILS or failed * 2 > len(jobs)
-    return len(alerts), f"scan Binance gagal ({last_error})" if broken else None
+    return len(alerts), sent, f"scan Binance gagal ({last_error})" if broken else None
 
 
 class Health:
@@ -380,6 +446,51 @@ class Health:
             self.since = None
             if self.notified and send_telegram("✅ Bot RSI kembali normal"):
                 self.notified = False
+
+
+def clock_text(ts):
+    return time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(ts)) if ts else None
+
+
+def report_delivery():
+    """Log gangguan Telegram; setelah pulih, laporkan sekali bahwa sempat gagal."""
+    global state_notice
+    now = time.time()
+    since = telegram["failing_since"]
+    if since and now - since >= ERROR_ALERT_AFTER:
+        note_outage(now)
+        log.error("Pengiriman Telegram gagal sejak %s (%s)",
+                  clock_text(since), telegram["last_error"])
+    if not ERROR_ALERT:
+        return
+    if state_notice and send_telegram(state_notice):
+        state_notice = ""
+    if telegram["outage"]:
+        start, error = telegram["outage"]
+        if send_telegram(f"⚠️ Pengiriman Telegram sempat gagal sejak {clock_text(start)} "
+                         f"({error}), sekarang pulih. Sinyal yang sudah tidak oversold "
+                         "tidak dikirim ulang."):
+            telegram["outage"] = None
+
+
+def write_status(problem, pending):
+    """Indikator kesehatan terpisah untuk data pasar, Telegram, dan state."""
+    status = {
+        "updated": clock_text(time.time()),
+        "market_data": {"ok": problem is None, "problem": problem},
+        "telegram": {
+            "ok": telegram["ok"],  # null = belum pernah mencoba mengirim
+            "last_success": clock_text(telegram["last_success"]),
+            "failing_since": clock_text(telegram["failing_since"]),
+            "last_error": telegram["last_error"],
+            "pending_signals": pending,
+        },
+        "state": {"ok": state_ok},
+    }
+    try:
+        STATE_FILE.with_name("status.json").write_text(json.dumps(status, indent=2))
+    except OSError as e:
+        log.debug("status.json tidak tertulis: %s", e)
 
 
 def check_once():
@@ -425,18 +536,19 @@ def run():
                 log.warning("Gagal memperbarui ranking: %s, coba lagi %s detik",
                             ranking_error, delay)
 
-        problem = None
+        problem, pending = None, 0
         if universe:
-            found, problem = scan(universe, state)
-            log.info("Scan %s koin selesai %.1f detik, %s sinyal baru",
-                     len(universe), time.time() - started, found)
+            found, sent, problem = scan(universe, state)
+            pending = found - sent
+            log.info("Scan %s koin selesai %.1f detik: %s sinyal baru, %s terkirim, %s tertunda",
+                     len(universe), time.time() - started, found, sent, pending)
         if not universe:
             problem = f"daftar koin belum bisa diambil ({ranking_error})"
         elif not problem and started - last_ranking_ok > max(3600, 3 * RANKING_INTERVAL):
             problem = f"ranking tidak diperbarui ({ranking_error})"
-        if not problem and not state_ok:
-            problem = "state.json tidak bisa ditulis"
-        health.update(problem)
+        health.update(problem or (None if state_ok else "state.json tidak bisa dibaca/ditulis"))
+        report_delivery()
+        write_status(problem, pending)
         time.sleep(max(1.0, SCAN_INTERVAL - (time.time() - started)))
 
 

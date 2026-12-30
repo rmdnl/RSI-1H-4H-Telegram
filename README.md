@@ -34,6 +34,8 @@ Harga: 612.4 USDT
 - Maksimal satu notifikasi per koin, per timeframe, per candle (tetap berlaku setelah restart)
 - Menangani rate limit Binance (HTTP 429/418 dan header weight)
 - Memberi jeda antar pesan Telegram (1,1 detik untuk chat pribadi, 3,1 detik untuk grup/channel) dan mematuhi `retry_after`
+- `state.json` yang rusak dicadangkan dan dilaporkan, tidak ditimpa begitu saja
+- Status data pasar dan pengiriman Telegram dipantau terpisah (`status.json`)
 - Peringatan Telegram jika bot bermasalah lebih dari 10 menit, dan saat sudah pulih (bisa dimatikan)
 - Koin baru listing diabaikan sampai datanya cukup (56 candle untuk RSI 14)
 - Satu dependensi: `requests`
@@ -154,6 +156,23 @@ Setelah tahap 1 berjalan normal, buka `/etc/systemd/system/rsi-bot.service`, akt
 | Restart (setelah mengubah `.env`) | `sudo systemctl restart rsi-bot` |
 | Hentikan | `sudo systemctl stop rsi-bot` |
 
+## Memeriksa kesehatan bot
+
+```bash
+sudo cat /var/lib/rsi-bot/status.json
+```
+
+| Bagian | Arti |
+|--------|------|
+| `market_data` | Ranking dan candle berhasil diambil |
+| `telegram` | Hasil pengiriman terakhir. `ok: null` berarti belum ada pesan yang dicoba sejak start |
+| `telegram.pending_signals` | Sinyal yang ditemukan tetapi belum terkirim |
+| `state` | `state.json` bisa dibaca dan ditulis |
+
+Jika Telegram mati, bot tidak bisa memberi tahu lewat Telegram. Gangguan dicatat di log (setelah 10 menit) dan di `status.json`, lalu dilaporkan setelah pengiriman pulih.
+
+## Memperbarui
+
 Memperbarui ke versi terbaru (menimpa `rsi-bot.service`, jadi aktifkan lagi tahap 2 jika dipakai):
 
 ```bash
@@ -199,6 +218,8 @@ Jika `TOP_N` besar sehingga butuh halaman tambahan, tiap halaman menambah 1 requ
 | `status=217/USER` | User `rsibot` belum dibuat, lihat langkah 2 |
 | `Tidak bisa membaca .../.env` | Jalankan dengan `sudo -u rsibot`, dan pastikan `.env` bermode `640` dengan grup `rsibot` |
 | `Permission denied` pada file kode setelah update | `sudo chmod -R a+rX /opt/rsi-bot` lalu `sudo chmod 640 /opt/rsi-bot/.env` |
+| `state.json rusak` | File lama disimpan sebagai `state.corrupt-<waktu>.json` di `/var/lib/rsi-bot`. Bot tetap berjalan |
+| `Pengiriman Telegram gagal sejak ...` di log | Periksa token, chat ID, dan koneksi. Uji dengan `--test-telegram` |
 | `Konfigurasi ... tidak valid` | Perbaiki nilai tersebut di `.env`, komentar ditulis di baris terpisah |
 | Tidak ada notifikasi | Wajar jika tidak ada koin yang oversold. Cek dengan `--cek` |
 
