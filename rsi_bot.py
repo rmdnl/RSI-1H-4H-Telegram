@@ -36,25 +36,58 @@ def load_env(path):
 
 load_env(BASE_DIR / ".env")
 
+
+
+def env_num(name, default, cast, low, high):
+    """Angka dari .env. Kosong = default, nilai salah = berhenti dengan pesan jelas."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = cast(raw)
+        if not low <= value <= high:
+            raise ValueError
+    except ValueError:
+        sys.exit(f"Konfigurasi {name} tidak valid: '{raw}' (harus angka {low} sampai {high}, "
+                 "komentar ditulis di baris terpisah)")
+    return value
+
+
+def env_bool(name, default):
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("true", "1", "yes"):
+        return True
+    if raw in ("false", "0", "no"):
+        return False
+    sys.exit(f"Konfigurasi {name} tidak valid: '{raw}' (isi true atau false)")
+
+
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 COINGECKO_API_KEY = os.getenv("COINGECKO_API_KEY", "")
-BINANCE_URL = os.getenv("BINANCE_URL", "https://data-api.binance.vision").rstrip("/")
+BINANCE_URL = (os.getenv("BINANCE_URL") or "https://data-api.binance.vision").rstrip("/")
 COINGECKO_URL = "https://api.coingecko.com/api/v3"
 
-TOP_N = int(os.getenv("TOP_N", "20"))
-RSI_PERIOD = int(os.getenv("RSI_PERIOD", "14"))
+TOP_N = env_num("TOP_N", 20, int, 1, 100)
+RSI_PERIOD = env_num("RSI_PERIOD", 14, int, 2, 50)
 TIMEFRAMES = (
-    ("1h", float(os.getenv("RSI_1H_BELOW", "25"))),
-    ("4h", float(os.getenv("RSI_4H_BELOW", "30"))),
+    ("1h", env_num("RSI_1H_BELOW", 25.0, float, 0, 100)),
+    ("4h", env_num("RSI_4H_BELOW", 30.0, float, 0, 100)),
 )
-SCAN_INTERVAL = max(15, int(os.getenv("SCAN_INTERVAL", "60")))           # detik
-RANKING_INTERVAL = max(300, int(os.getenv("RANKING_INTERVAL", "900")))   # detik
-CLOSED_CANDLE_ONLY = os.getenv("CLOSED_CANDLE_ONLY", "false").lower() == "true"
+SCAN_INTERVAL = max(15, env_num("SCAN_INTERVAL", 60, int, 1, 86400))           # detik
+RANKING_INTERVAL = max(300, env_num("RANKING_INTERVAL", 900, int, 1, 86400))   # detik
+CLOSED_CANDLE_ONLY = env_bool("CLOSED_CANDLE_ONLY", False)
+ERROR_ALERT = env_bool("ERROR_ALERT", True)
 
 CANDLE_LIMIT = 200        # cukup agar RSI Wilder sama dengan chart; weight tetap 2
 WEIGHT_SOFT_LIMIT = 3000  # batas Binance 6000/menit per IP, bot berhenti di separuhnya
 STATE_FILE = BASE_DIR / "state.json"
+MIN_CANDLES = RSI_PERIOD * 4  # koin baru listing: tunggu data cukup (temuan 10)
+MAX_PRICE_DIFF = 0.30         # beda harga CoinGecko vs Binance untuk koin yang belum dikenal
+MAX_FAILS = 3                 # gagal berturut-turut sebelum siklus scan dihentikan
+ERROR_ALERT_AFTER = 600       # detik bermasalah terus sebelum kirim peringatan
 
 # Stablecoin/fiat cadangan, di luar daftar kategori stablecoin CoinGecko
 STABLE_SYMBOLS = {
@@ -68,7 +101,19 @@ EXCLUDE_SYMBOLS = {"WBTC", "WBETH", "STETH", "WSTETH", "WEETH", "BNSOL"} | {
 
 log = logging.getLogger("rsi-bot")
 session = requests.Session()
-session.headers["User-Agent"] = "rsi-alert-bot/1.0"
+session.headers["User-Agent"] = "rsi-alert-bot/1.1"
+state_ok = True      # False jika state.json gagal ditulis
+last_skipped = None  # agar koin yang dilewati hanya dicatat saat berubah
+
+
+def describe(e):
+    """Ringkasan error tanpa URL panjang."""
+    response = getattr(e, "response", None)
+    if response is not None:
+        return f"HTTP {response.status_code}"
+    if isinstance(e, requests.RequestException):
+        return type(e).__name__
+    return f"{type(e).__name__}: {e}"
 
 
 # ---------------------------------------------------------------- HTTP
@@ -77,7 +122,7 @@ def binance_get(path, params=None):
     """GET ke Binance dengan penanganan rate limit (weight, 429, 418)."""
     for attempt in range(3):
         try:
-            r = session.get(BINANCE_URL + path, params=params, timeout=15)
+            r = session.get(BINANCE_URL + path, params=params, timeout=10)
         except requests.RequestException:
             if attempt == 2:
                 raise
@@ -87,6 +132,9 @@ def binance_get(path, params=None):
         if r.status_code in (429, 418):
             wait = int(r.headers.get("Retry-After", 60)) + 1
             log.warning("Rate limit Binance (HTTP %s), jeda %s detik", r.status_code, wait)
+            if wait >= ERROR_ALERT_AFTER and ERROR_ALERT and TELEGRAM_TOKEN:
+                send_telegram(f"⚠️ Binance memblokir sementara (HTTP {r.status_code}). "
+                              f"Bot berhenti scan selama {wait // 60} menit.")
             time.sleep(wait)
             continue
         if r.status_code >= 500 and attempt < 2:
@@ -113,8 +161,13 @@ def coingecko_markets(**extra):
 
 # ---------------------------------------------------------------- Ranking
 
-def load_universe():
-    """Daftar [(rank, symbol)] TOP_N koin non-stablecoin yang punya pair USDT aktif."""
+def load_universe(known=frozenset()):
+    """Daftar [(rank, symbol)] TOP_N koin non-stablecoin yang punya pair USDT aktif.
+
+    known = symbol yang sudah lolos sebelumnya; tidak dicek ulang harganya, supaya koin
+    tidak hilang dari daftar saat harga bergerak tajam dan CoinGecko tertinggal.
+    """
+    global last_skipped
     stable_ids = {c["id"] for c in coingecko_markets(category="stablecoins", per_page=250)}
     coins = coingecko_markets(per_page=100)
 
@@ -125,24 +178,28 @@ def load_universe():
                 if s["quoteAsset"] == "USDT" and s["status"] == "TRADING"}
     prices = {p["symbol"]: float(p["price"]) for p in binance_get("/api/v3/ticker/price")}
 
-    universe = []
+    universe, skipped = [], []
     for coin in coins:
         base = coin["symbol"].upper()
         symbol = base + "USDT"
         if coin["id"] in stable_ids or base in STABLE_SYMBOLS or base in EXCLUDE_SYMBOLS:
             continue
         if symbol not in tradable:
+            skipped.append(f"{base} (tidak ada pair USDT)")
             continue
-        # Ticker bisa sama untuk koin berbeda: cocokkan harganya
+        # Ticker bisa sama untuk koin berbeda: cocokkan harganya saat pertama masuk
         ref, price = coin.get("current_price"), prices.get(symbol)
-        if ref and price and abs(price / ref - 1) > 0.10:
-            log.warning("%s dilewati: harga Binance beda jauh dari CoinGecko", symbol)
+        if symbol not in known and ref and price and abs(price / ref - 1) > MAX_PRICE_DIFF:
+            skipped.append(f"{base} (harga beda jauh dari CoinGecko)")
             continue
         if symbol in (s for _, s in universe):
             continue
         universe.append((len(universe) + 1, symbol))
         if len(universe) == TOP_N:
             break
+    if skipped and skipped != last_skipped:
+        log.info("Dilewati: %s", ", ".join(skipped))
+    last_skipped = skipped
     return universe
 
 
@@ -169,7 +226,7 @@ def read_rsi(symbol, interval):
                          {"symbol": symbol, "interval": interval, "limit": CANDLE_LIMIT})
     if CLOSED_CANDLE_ONLY and klines and klines[-1][6] > time.time() * 1000:
         klines = klines[:-1]
-    if not klines:
+    if len(klines) < MIN_CANDLES:
         return None, 0, ""
     return rsi([float(k[4]) for k in klines]), klines[-1][0], klines[-1][4]
 
@@ -190,7 +247,11 @@ def send_telegram(text):
         if r.status_code == 200:
             return True
         if r.status_code == 429:
-            time.sleep(r.json().get("parameters", {}).get("retry_after", 5) + 1)
+            try:
+                wait = int(r.json()["parameters"]["retry_after"])
+            except (ValueError, KeyError, TypeError):
+                wait = 5
+            time.sleep(min(wait, 300) + 1)
             continue
         log.error("Telegram menolak (HTTP %s): %s", r.status_code, r.text[:200])
         return False
@@ -201,15 +262,23 @@ def send_telegram(text):
 
 def load_state():
     try:
-        return json.loads(STATE_FILE.read_text())
+        state = json.loads(STATE_FILE.read_text())
+        return state if isinstance(state, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
 def save_state(state):
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state))
-    tmp.replace(STATE_FILE)
+    """Gagal menulis tidak boleh mematikan bot: status tetap ada di memori."""
+    global state_ok
+    try:
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state))
+        tmp.replace(STATE_FILE)
+        state_ok = True
+    except OSError as e:
+        state_ok = False
+        log.error("Tidak bisa menulis %s: %s", STATE_FILE.name, e)
 
 
 def fmt_price(value):
@@ -217,22 +286,32 @@ def fmt_price(value):
 
 
 def scan(universe, state):
-    """Scan semua koin dan kirim alert. Maksimal 1 alert per koin per timeframe per candle."""
+    """Scan semua koin dan kirim alert. Maksimal 1 alert per koin per timeframe per candle.
+
+    Mengembalikan (jumlah_sinyal_baru, pesan_masalah_atau_None).
+    """
     alerts = []  # (kunci_state, candle, teks)
-    for rank, symbol in universe:
-        for interval, threshold in TIMEFRAMES:
-            try:
-                value, candle, price = read_rsi(symbol, interval)
-            except Exception as e:  # satu koin gagal tidak menghentikan yang lain
-                log.warning("%s %s gagal: %s", symbol, interval, e)
-                continue
-            key = f"{symbol}:{interval}"
-            if value is None or value >= threshold or state.get(key) == candle:
-                continue
-            alerts.append((key, candle,
-                           f"#{rank} {symbol[:-4]}/USDT | TF {interval.upper()}\n"
-                           f"RSI {RSI_PERIOD}: {value:.2f} (di bawah {threshold:g})\n"
-                           f"Harga: {fmt_price(price)} USDT"))
+    jobs = [(r, s, i, t) for r, s in universe for i, t in TIMEFRAMES]
+    failed = streak = 0
+    last_error = ""
+    for rank, symbol, interval, threshold in jobs:
+        try:
+            value, candle, price = read_rsi(symbol, interval)
+        except Exception as e:  # satu koin gagal tidak menghentikan yang lain
+            failed, streak, last_error = failed + 1, streak + 1, describe(e)
+            log.warning("%s %s gagal: %s", symbol, interval, last_error)
+            if streak >= MAX_FAILS:
+                log.warning("%s kali gagal berturut-turut, siklus ini dihentikan", streak)
+                break
+            continue
+        streak = 0
+        key = f"{symbol}:{interval}"
+        if value is None or value >= threshold or state.get(key) == candle:
+            continue
+        alerts.append((key, candle,
+                       f"#{rank} {symbol[:-4]}/USDT | TF {interval.upper()}\n"
+                       f"RSI {RSI_PERIOD}: {value:.2f} (di bawah {threshold:g})\n"
+                       f"Harga: {fmt_price(price)} USDT"))
 
     for i in range(0, len(alerts), 15):  # jaga di bawah 4096 karakter per pesan
         batch = alerts[i:i + 15]
@@ -240,40 +319,85 @@ def scan(universe, state):
             state.update({key: candle for key, candle, _ in batch})
             save_state(state)
             log.info("%s alert terkirim", len(batch))
-    return len(alerts)
+
+    broken = streak >= MAX_FAILS or failed * 2 > len(jobs)
+    return len(alerts), f"scan Binance gagal ({last_error})" if broken else None
+
+
+class Health:
+    """Satu peringatan jika masalah bertahan, satu pesan lagi saat pulih."""
+
+    def __init__(self):
+        self.since = None
+        self.notified = False
+
+    def update(self, problem):
+        if problem:
+            if self.since is None:
+                self.since = time.time()
+            if ERROR_ALERT and not self.notified and time.time() - self.since >= ERROR_ALERT_AFTER:
+                self.notified = send_telegram(f"⚠️ Bot RSI bermasalah: {problem}")
+        else:
+            self.since = None
+            if self.notified and send_telegram("✅ Bot RSI kembali normal"):
+                self.notified = False
 
 
 def check_once():
-    universe = load_universe()
+    try:
+        universe = load_universe()
+    except Exception as e:
+        sys.exit(f"Gagal mengambil daftar koin: {describe(e)}")
     print(f"{'#':>3} {'PAIR':<12}" + "".join(f"{i.upper():>8}" for i, _ in TIMEFRAMES))
     for rank, symbol in universe:
         row = f"{rank:>3} {symbol:<12}"
         for interval, _ in TIMEFRAMES:
-            value = read_rsi(symbol, interval)[0]
-            row += f"{value:8.2f}" if value is not None else f"{'-':>8}"
+            try:
+                value = read_rsi(symbol, interval)[0]
+                row += f"{value:8.2f}" if value is not None else f"{'-':>8}"
+            except Exception as e:
+                log.warning("%s %s gagal: %s", symbol, interval, describe(e))
+                row += f"{'ERR':>8}"
         print(row)
 
 
 def run():
     state = load_state()
-    universe, next_ranking = [], 0.0
+    save_state(state)  # ketahui sejak awal jika tidak bisa ditulis
+    health = Health()
+    universe, next_ranking, ranking_fails, ranking_error = [], 0.0, 0, ""
+    last_ranking_ok = time.time()
     while True:
         started = time.time()
         if started >= next_ranking:
             try:
-                new = load_universe()
+                new = load_universe({s for _, s in universe})
                 if not new:
                     raise RuntimeError("daftar koin kosong")
                 if new != universe:
                     log.info("Daftar koin: %s", ", ".join(s[:-4] for _, s in new))
-                universe, next_ranking = new, started + RANKING_INTERVAL
-            except Exception as e:  # pakai daftar lama, coba lagi 2 menit lagi
-                log.warning("Gagal memperbarui ranking: %s", e)
-                next_ranking = started + 120
+                universe, ranking_fails, last_ranking_ok = new, 0, started
+                next_ranking = started + RANKING_INTERVAL
+            except Exception as e:  # pakai daftar lama, jeda makin panjang (maks 1 jam)
+                ranking_fails += 1
+                ranking_error = describe(e)
+                delay = min(3600, 120 * 2 ** min(ranking_fails - 1, 5))
+                next_ranking = started + delay
+                log.warning("Gagal memperbarui ranking: %s, coba lagi %s detik",
+                            ranking_error, delay)
+
+        problem = None
         if universe:
-            found = scan(universe, state)
+            found, problem = scan(universe, state)
             log.info("Scan %s koin selesai %.1f detik, %s sinyal baru",
                      len(universe), time.time() - started, found)
+        if not universe:
+            problem = f"daftar koin belum bisa diambil ({ranking_error})"
+        elif not problem and started - last_ranking_ok > max(3600, 3 * RANKING_INTERVAL):
+            problem = f"ranking tidak diperbarui ({ranking_error})"
+        if not problem and not state_ok:
+            problem = "state.json tidak bisa ditulis"
+        health.update(problem)
         time.sleep(max(1.0, SCAN_INTERVAL - (time.time() - started)))
 
 

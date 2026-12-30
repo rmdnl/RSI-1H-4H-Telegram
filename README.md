@@ -33,6 +33,8 @@ Harga: 612.4 USDT
 - Koin tanpa pair USDT di Binance Spot diganti peringkat berikutnya
 - Maksimal satu notifikasi per koin, per timeframe, per candle (tetap berlaku setelah restart)
 - Menangani rate limit Binance (HTTP 429/418 dan header weight)
+- Peringatan Telegram jika bot bermasalah lebih dari 10 menit, dan saat sudah pulih (bisa dimatikan)
+- Koin baru listing diabaikan sampai datanya cukup (56 candle untuk RSI 14)
 - Satu dependensi: `requests`
 
 ## Kebutuhan
@@ -72,6 +74,7 @@ venv/bin/pip install requests
 
 ```bash
 cp env.example .env
+chmod 600 .env   # hanya Anda yang bisa membaca token
 nano .env
 ```
 
@@ -114,6 +117,7 @@ Status `active (running)` berarti bot sudah berjalan. Untuk mencoba tanpa servic
 | `SCAN_INTERVAL` | `60` | Jeda antar scan dalam detik (minimal 15) |
 | `RANKING_INTERVAL` | `900` | Jeda pembaruan ranking dalam detik (minimal 300) |
 | `CLOSED_CANDLE_ONLY` | `false` | `true` = hanya menghitung candle yang sudah close |
+| `ERROR_ALERT` | `true` | Kirim peringatan jika bot bermasalah |
 | `EXCLUDE_SYMBOLS` | kosong | Koin tambahan yang dikecualikan, contoh `PAXG,XAUT` |
 | `BINANCE_URL` | `https://data-api.binance.vision` | Endpoint data pasar publik Binance |
 
@@ -135,7 +139,7 @@ cd ~/rsi-bot && git pull && sudo systemctl restart rsi-bot
 ## Cara kerja
 
 1. Mengambil daftar market cap dan daftar stablecoin dari CoinGecko.
-2. Mencocokkannya dengan pair USDT yang aktif di Binance. Koin dengan selisih harga lebih dari 10% antara kedua sumber dilewati, untuk menghindari ticker yang sama tetapi koinnya berbeda.
+2. Mencocokkannya dengan pair USDT yang aktif di Binance. Koin yang baru pertama masuk dan selisih harganya lebih dari 30% antara kedua sumber dilewati, untuk menghindari ticker yang sama tetapi koinnya berbeda.
 3. Mengambil 200 candle per koin untuk tiap timeframe, lalu menghitung RSI dengan smoothing Wilder.
 4. Mengirim notifikasi jika RSI di bawah batas.
 
@@ -159,6 +163,8 @@ Menurunkan `RANKING_INTERVAL` di bawah sekitar 600 detik dapat menghabiskan kuot
 | `Telegram menolak (HTTP 401)` | Token salah |
 | `Telegram menolak (HTTP 400)` atau `403` | Periksa chat ID, dan pastikan Anda sudah mengirim pesan ke bot |
 | `Gagal memperbarui ranking` dengan kode `429` | Isi `COINGECKO_API_KEY` atau perbesar `RANKING_INTERVAL` |
+| `⚠️ Bot RSI bermasalah` | Lihat penyebabnya di `journalctl -u rsi-bot -n 50`. Jika jaringan atau Telegram mati total, peringatan tidak bisa terkirim |
+| `Konfigurasi ... tidak valid` | Perbaiki nilai tersebut di `.env`, komentar ditulis di baris terpisah |
 | Tidak ada notifikasi | Wajar jika tidak ada koin yang oversold. Cek dengan `--cek` |
 
 ## Keamanan
