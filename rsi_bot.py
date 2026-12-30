@@ -95,6 +95,8 @@ MAX_FAILS = 3                 # gagal berturut-turut sebelum siklus scan dihenti
 ERROR_ALERT_AFTER = 600       # detik bermasalah terus sebelum kirim peringatan
 PAGE_SIZE = 250               # maksimum per halaman CoinGecko
 MAX_PAGES = 4                 # cari paling jauh sampai peringkat 1000
+# Jeda minimum antar pesan: chat pribadi 1 per detik, grup/channel 20 per menit
+TELEGRAM_GAP = 3.1 if TELEGRAM_CHAT_ID.startswith(("-", "@")) else 1.1
 
 # Stablecoin/fiat cadangan, di luar daftar kategori stablecoin CoinGecko
 STABLE_SYMBOLS = {
@@ -112,6 +114,7 @@ session.headers["User-Agent"] = "rsi-alert-bot/1.1"
 state_ok = True      # False jika state.json gagal ditulis
 last_skipped = None  # agar koin yang dilewati hanya dicatat saat berubah
 verified_ids = set() # id CoinGecko yang harganya sudah cocok dengan Binance
+telegram_ready_at = 0.0  # waktu (monotonic) paling cepat untuk pesan berikutnya
 
 
 def describe(e):
@@ -253,16 +256,25 @@ def read_rsi(symbol, interval):
 # ---------------------------------------------------------------- Telegram
 
 def send_telegram(text):
+    """Kirim satu pesan dengan jeda antar pesan. False = belum terkirim."""
+    global telegram_ready_at
     # Jangan log URL atau exception mentah: keduanya memuat token bot.
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text}
     for attempt in range(3):
+        delay = telegram_ready_at - time.monotonic()
+        if delay > 60:  # diminta menunggu lama: jangan tahan scan, coba di siklus lain
+            return False
+        if delay > 0:
+            time.sleep(delay)
         try:
             r = session.post(url, json=payload, timeout=15)
         except requests.RequestException as e:
             log.warning("Telegram tidak terjangkau: %s", type(e).__name__)
             time.sleep(2 ** attempt)
             continue
+        finally:
+            telegram_ready_at = time.monotonic() + TELEGRAM_GAP
         if r.status_code == 200:
             return True
         if r.status_code == 429:
@@ -270,7 +282,8 @@ def send_telegram(text):
                 wait = int(r.json()["parameters"]["retry_after"])
             except (ValueError, KeyError, TypeError):
                 wait = 5
-            time.sleep(min(wait, 300) + 1)
+            log.warning("Telegram membatasi pengiriman, tunggu %s detik", wait)
+            telegram_ready_at = time.monotonic() + wait + 1
             continue
         log.error("Telegram menolak (HTTP %s): %s", r.status_code, r.text[:200])
         return False
@@ -334,10 +347,11 @@ def scan(universe, state):
 
     for i in range(0, len(alerts), 15):  # jaga di bawah 4096 karakter per pesan
         batch = alerts[i:i + 15]
-        if send_telegram("🔻 RSI OVERSOLD\n\n" + "\n\n".join(a[2] for a in batch)):
-            state.update({key: candle for key, candle, _ in batch})
-            save_state(state)
-            log.info("%s alert terkirim", len(batch))
+        if not send_telegram("🔻 RSI OVERSOLD\n\n" + "\n\n".join(a[2] for a in batch)):
+            break  # sisanya dicoba lagi pada scan berikutnya
+        state.update({key: candle for key, candle, _ in batch})
+        save_state(state)
+        log.info("%s alert terkirim", len(batch))
 
     broken = streak >= MAX_FAILS or failed * 2 > len(jobs)
     return len(alerts), f"scan Binance gagal ({last_error})" if broken else None

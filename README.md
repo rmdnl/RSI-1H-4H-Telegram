@@ -33,6 +33,7 @@ Harga: 612.4 USDT
 - Koin tanpa pair USDT di Binance Spot diganti peringkat berikutnya
 - Maksimal satu notifikasi per koin, per timeframe, per candle (tetap berlaku setelah restart)
 - Menangani rate limit Binance (HTTP 429/418 dan header weight)
+- Memberi jeda antar pesan Telegram (1,1 detik untuk chat pribadi, 3,1 detik untuk grup/channel) dan mematuhi `retry_after`
 - Peringatan Telegram jika bot bermasalah lebih dari 10 menit, dan saat sudah pulih (bisa dimatikan)
 - Koin baru listing diabaikan sampai datanya cukup (56 candle untuk RSI 14)
 - Satu dependensi: `requests`
