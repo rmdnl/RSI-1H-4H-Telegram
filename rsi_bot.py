@@ -93,6 +93,8 @@ MIN_CANDLES = RSI_PERIOD * 4  # koin baru listing: tunggu data cukup (temuan 10)
 MAX_PRICE_DIFF = 0.30         # beda harga CoinGecko vs Binance untuk koin yang belum dikenal
 MAX_FAILS = 3                 # gagal berturut-turut sebelum siklus scan dihentikan
 ERROR_ALERT_AFTER = 600       # detik bermasalah terus sebelum kirim peringatan
+PAGE_SIZE = 250               # maksimum per halaman CoinGecko
+MAX_PAGES = 4                 # cari paling jauh sampai peringkat 1000
 
 # Stablecoin/fiat cadangan, di luar daftar kategori stablecoin CoinGecko
 STABLE_SYMBOLS = {
@@ -109,6 +111,7 @@ session = requests.Session()
 session.headers["User-Agent"] = "rsi-alert-bot/1.1"
 state_ok = True      # False jika state.json gagal ditulis
 last_skipped = None  # agar koin yang dilewati hanya dicatat saat berubah
+verified_ids = set() # id CoinGecko yang harganya sudah cocok dengan Binance
 
 
 def describe(e):
@@ -166,16 +169,23 @@ def coingecko_markets(**extra):
 
 # ---------------------------------------------------------------- Ranking
 
-def load_universe(known=frozenset()):
+def ranked_coins():
+    """Koin urut market cap. Halaman berikutnya hanya diambil jika masih dibutuhkan."""
+    for page in range(1, MAX_PAGES + 1):
+        coins = coingecko_markets(per_page=PAGE_SIZE, page=page)
+        yield from coins
+        if len(coins) < PAGE_SIZE:
+            return
+
+
+def load_universe():
     """Daftar [(rank, symbol)] TOP_N koin non-stablecoin yang punya pair USDT aktif.
 
-    known = symbol yang sudah lolos sebelumnya; tidak dicek ulang harganya, supaya koin
-    tidak hilang dari daftar saat harga bergerak tajam dan CoinGecko tertinggal.
+    Koin yang sudah lolos (verified_ids) tidak dicek ulang harganya, supaya tidak hilang
+    dari daftar saat harga bergerak tajam dan CoinGecko tertinggal.
     """
     global last_skipped
     stable_ids = {c["id"] for c in coingecko_markets(category="stablecoins", per_page=250)}
-    coins = coingecko_markets(per_page=100)
-
     info = binance_get("/api/v3/exchangeInfo", {
         "permissions": "SPOT", "symbolStatus": "TRADING", "showPermissionSets": "false",
     })
@@ -184,7 +194,7 @@ def load_universe(known=frozenset()):
     prices = {p["symbol"]: float(p["price"]) for p in binance_get("/api/v3/ticker/price")}
 
     universe, skipped = [], []
-    for coin in coins:
+    for coin in ranked_coins():
         base = coin["symbol"].upper()
         symbol = base + "USDT"
         if coin["id"] in stable_ids or base in STABLE_SYMBOLS or base in EXCLUDE_SYMBOLS:
@@ -194,17 +204,21 @@ def load_universe(known=frozenset()):
             continue
         # Ticker bisa sama untuk koin berbeda: cocokkan harganya saat pertama masuk
         ref, price = coin.get("current_price"), prices.get(symbol)
-        if symbol not in known and ref and price and abs(price / ref - 1) > MAX_PRICE_DIFF:
+        if coin["id"] not in verified_ids and ref and price and abs(price / ref - 1) > MAX_PRICE_DIFF:
             skipped.append(f"{base} (harga beda jauh dari CoinGecko)")
             continue
         if symbol in (s for _, s in universe):
             continue
         universe.append((len(universe) + 1, symbol))
+        verified_ids.add(coin["id"])
         if len(universe) == TOP_N:
             break
     if skipped and skipped != last_skipped:
-        log.info("Dilewati: %s", ", ".join(skipped))
+        log.info("Dilewati %s koin: %s%s", len(skipped), ", ".join(skipped[:15]),
+                 " ..." if len(skipped) > 15 else "")
     last_skipped = skipped
+    if len(universe) < TOP_N:
+        log.warning("Hanya %s dari %s koin yang memenuhi syarat", len(universe), TOP_N)
     return universe
 
 
@@ -376,7 +390,7 @@ def run():
         started = time.time()
         if started >= next_ranking:
             try:
-                new = load_universe({s for _, s in universe})
+                new = load_universe()
                 if not new:
                     raise RuntimeError("daftar koin kosong")
                 if new != universe:

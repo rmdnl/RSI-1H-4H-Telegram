@@ -110,7 +110,7 @@ Status `active (running)` berarti bot sudah berjalan. Untuk mencoba tanpa servic
 | `TELEGRAM_BOT_TOKEN` | - | **Wajib.** Token dari BotFather |
 | `TELEGRAM_CHAT_ID` | - | **Wajib.** Tujuan notifikasi |
 | `COINGECKO_API_KEY` | kosong | Demo API key CoinGecko |
-| `TOP_N` | `20` | Jumlah koin yang di-scan |
+| `TOP_N` | `20` | Jumlah koin yang di-scan (1 sampai 100) |
 | `RSI_PERIOD` | `14` | Periode RSI |
 | `RSI_1H_BELOW` | `25` | Batas RSI timeframe 1H |
 | `RSI_4H_BELOW` | `30` | Batas RSI timeframe 4H |
@@ -138,7 +138,7 @@ cd ~/rsi-bot && git pull && venv/bin/pip install -r requirements.txt && sudo sys
 
 ## Cara kerja
 
-1. Mengambil daftar market cap dan daftar stablecoin dari CoinGecko.
+1. Mengambil daftar market cap (250 koin per halaman, lanjut ke halaman berikutnya sampai `TOP_N` terpenuhi, maksimal peringkat 1000) dan daftar stablecoin dari CoinGecko.
 2. Mencocokkannya dengan pair USDT yang aktif di Binance. Koin yang baru pertama masuk dan selisih harganya lebih dari 30% antara kedua sumber dilewati, untuk menghindari ticker yang sama tetapi koinnya berbeda.
 3. Mengambil 200 candle per koin untuk tiap timeframe, lalu menghitung RSI dengan smoothing Wilder.
 4. Mengirim notifikasi jika RSI di bawah batas.
@@ -154,6 +154,8 @@ Secara default RSI dihitung termasuk candle yang **masih berjalan**, sehingga ni
 | CoinGecko | 2 request tiap 15 menit (±5.800 per bulan) | Demo plan: 100 per menit, 10.000 per bulan |
 
 Menurunkan `RANKING_INTERVAL` di bawah sekitar 600 detik dapat menghabiskan kuota bulanan CoinGecko.
+
+Jika `TOP_N` besar sehingga butuh halaman tambahan, tiap halaman menambah 1 request per pembaruan (2 halaman: ±8.900 per bulan). Jika butuh 3 halaman atau lebih, naikkan `RANKING_INTERVAL` menjadi `1800`.
 
 ## Troubleshooting
 
