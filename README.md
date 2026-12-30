@@ -41,7 +41,15 @@ Harga: 612.4 USDT
 - Bot Telegram (token dan chat ID)
 - Opsional tetapi disarankan: [Demo API key CoinGecko](https://www.coingecko.com/en/api/pricing) (gratis)
 
-## Instalasi (Ubuntu)
+## Instalasi (Ubuntu / VPS)
+
+### 1. Siapkan bot Telegram
+
+1. Chat [@BotFather](https://t.me/BotFather), kirim `/newbot`, lalu salin **token** yang diberikan.
+2. Kirim satu pesan ke bot baru Anda.
+3. Buka `https://api.telegram.org/bot<TOKEN>/getUpdates` di browser dan salin angka `chat.id`.
+
+### 2. Unduh bot
 
 ```bash
 sudo apt update
@@ -49,18 +57,48 @@ sudo apt install -y git python3-venv
 cd ~
 git clone https://github.com/rmdnl/RSI-1H-4H-Telegram.git rsi-bot
 cd rsi-bot
+```
+
+> Jika muncul `destination path 'rsi-bot' already exists`, folder lama masih ada. Ganti namanya dengan `mv ~/rsi-bot ~/rsi-bot-lama`, lalu ulangi `git clone` dan `cd rsi-bot`. Jika `.env` lama sudah terisi, salin dengan `cp ~/rsi-bot-lama/.env .` lalu di langkah 4 lewati perintah `cp env.example .env`.
+
+### 3. Pasang dependensi
+
+```bash
 python3 -m venv venv
 venv/bin/pip install requests
+```
+
+### 4. Isi konfigurasi
+
+```bash
 cp env.example .env
 nano .env
 ```
 
-## Menyiapkan Telegram
+Isi `TELEGRAM_BOT_TOKEN` dan `TELEGRAM_CHAT_ID`. Simpan dengan `Ctrl+O`, `Enter`, lalu keluar dengan `Ctrl+X`.
 
-1. Chat [@BotFather](https://t.me/BotFather), kirim `/newbot`, lalu salin **token** yang diberikan.
-2. Kirim satu pesan ke bot baru Anda.
-3. Buka `https://api.telegram.org/bot<TOKEN>/getUpdates` dan salin angka `chat.id`.
-4. Isi keduanya di `.env`.
+### 5. Uji
+
+```bash
+venv/bin/python rsi_bot.py --cek            # tampilkan RSI semua koin, tanpa Telegram
+venv/bin/python rsi_bot.py --test-telegram  # kirim pesan uji
+```
+
+Lanjutkan hanya jika tabel RSI muncul dan pesan uji masuk ke Telegram.
+
+### 6. Jalankan sebagai service
+
+Jalankan dari dalam folder bot. Perintah pertama otomatis menyesuaikan user dan path (termasuk jika Anda login sebagai `root`).
+
+```bash
+sed -e "s|^User=.*|User=$(whoami)|" -e "s|/home/ubuntu/rsi-bot|$(pwd)|g" rsi-bot.service | sudo tee /etc/systemd/system/rsi-bot.service
+sudo systemctl daemon-reload
+sudo systemctl enable rsi-bot
+sudo systemctl restart rsi-bot
+sudo systemctl status rsi-bot
+```
+
+Status `active (running)` berarti bot sudah berjalan. Untuk mencoba tanpa service, jalankan `venv/bin/python rsi_bot.py` dan hentikan dengan `Ctrl+C`.
 
 ## Konfigurasi (`.env`)
 
@@ -79,23 +117,7 @@ nano .env
 | `EXCLUDE_SYMBOLS` | kosong | Koin tambahan yang dikecualikan, contoh `PAXG,XAUT` |
 | `BINANCE_URL` | `https://data-api.binance.vision` | Endpoint data pasar publik Binance |
 
-## Menjalankan
-
-```bash
-venv/bin/python rsi_bot.py --cek            # tampilkan RSI semua koin, tanpa Telegram
-venv/bin/python rsi_bot.py --test-telegram  # kirim pesan uji
-venv/bin/python rsi_bot.py                  # jalankan bot
-```
-
-## Menjalankan sebagai service (systemd)
-
-File `rsi-bot.service` memakai user `ubuntu` dan folder `/home/ubuntu/rsi-bot`. Jika berbeda, ubah `User`, `WorkingDirectory`, dan `ExecStart` terlebih dahulu.
-
-```bash
-sudo cp rsi-bot.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now rsi-bot
-```
+## Mengelola service
 
 | Keperluan | Perintah |
 |-----------|----------|

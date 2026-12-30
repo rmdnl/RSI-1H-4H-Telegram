@@ -1,0 +1,13 @@
+# Rahasia
+.env
+.env.*
+
+# File runtime bot
+state.json
+state.tmp
+*.log
+
+# Python
+venv/
+__pycache__/
+*.pyc
