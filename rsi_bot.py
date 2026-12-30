@@ -30,9 +30,14 @@ BASE_DIR = Path(__file__).resolve().parent
 
 def load_env(path):
     """Pembaca .env sederhana. Variabel environment yang sudah ada tidak ditimpa."""
-    if not path.exists():
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
         return
-    for line in path.read_text(encoding="utf-8").splitlines():
+    except PermissionError:
+        sys.exit(f"Tidak bisa membaca {path}: jalankan sebagai user bot, "
+                 "misalnya sudo -u rsibot ...")
+    for line in lines:
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
             key, value = line.split("=", 1)
@@ -88,7 +93,8 @@ ERROR_ALERT = env_bool("ERROR_ALERT", True)
 
 CANDLE_LIMIT = 200        # cukup agar RSI Wilder sama dengan chart; weight tetap 2
 WEIGHT_SOFT_LIMIT = 3000  # batas Binance 6000/menit per IP, bot berhenti di separuhnya
-STATE_FILE = BASE_DIR / "state.json"
+# Di bawah systemd (StateDirectory) state disimpan di luar folder kode
+STATE_FILE = Path(os.getenv("STATE_DIRECTORY") or BASE_DIR) / "state.json"
 MIN_CANDLES = RSI_PERIOD * 4  # koin baru listing: tunggu data cukup (temuan 10)
 MAX_PRICE_DIFF = 0.30         # beda harga CoinGecko vs Binance untuk koin yang belum dikenal
 MAX_FAILS = 3                 # gagal berturut-turut sebelum siklus scan dihentikan
@@ -310,7 +316,7 @@ def save_state(state):
         state_ok = True
     except OSError as e:
         state_ok = False
-        log.error("Tidak bisa menulis %s: %s", STATE_FILE.name, e)
+        log.error("Tidak bisa menulis %s: %s", STATE_FILE, e)
 
 
 def fmt_price(value):

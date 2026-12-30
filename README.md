@@ -52,57 +52,80 @@ Harga: 612.4 USDT
 2. Kirim satu pesan ke bot baru Anda.
 3. Buka `https://api.telegram.org/bot<TOKEN>/getUpdates` di browser dan salin angka `chat.id`.
 
-### 2. Unduh bot
+### 2. Buat user khusus dan unduh bot
+
+Bot dijalankan oleh user `rsibot` yang tidak punya hak `root` dan tidak bisa login.
 
 ```bash
 sudo apt update
 sudo apt install -y git python3-venv
-cd ~
-git clone https://github.com/rmdnl/RSI-1H-4H-Telegram.git rsi-bot
-cd rsi-bot
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin rsibot
+sudo git clone https://github.com/rmdnl/RSI-1H-4H-Telegram.git /opt/rsi-bot
+cd /opt/rsi-bot
 ```
-
-> Jika muncul `destination path 'rsi-bot' already exists`, folder lama masih ada. Ganti namanya dengan `mv ~/rsi-bot ~/rsi-bot-lama`, lalu ulangi `git clone` dan `cd rsi-bot`. Jika `.env` lama sudah terisi, salin dengan `cp ~/rsi-bot-lama/.env .` lalu di langkah 4 lewati perintah `cp env.example .env`.
 
 ### 3. Pasang dependensi
 
 ```bash
-python3 -m venv venv
-venv/bin/pip install -r requirements.txt
+sudo python3 -m venv venv
+sudo venv/bin/pip install -r requirements.txt
+sudo chmod -R a+rX /opt/rsi-bot
 ```
 
 ### 4. Isi konfigurasi
 
 ```bash
-cp env.example .env
-chmod 600 .env   # hanya Anda yang bisa membaca token
-nano .env
+sudo cp env.example .env
+sudo chown root:rsibot .env
+sudo chmod 640 .env          # dibaca root dan rsibot saja
+sudo nano .env
 ```
 
 Isi `TELEGRAM_BOT_TOKEN` dan `TELEGRAM_CHAT_ID`. Simpan dengan `Ctrl+O`, `Enter`, lalu keluar dengan `Ctrl+X`.
 
-### 5. Uji
+### 5. Uji sebagai user bot
 
 ```bash
-venv/bin/python rsi_bot.py --cek            # tampilkan RSI semua koin, tanpa Telegram
-venv/bin/python rsi_bot.py --test-telegram  # kirim pesan uji
+sudo -u rsibot venv/bin/python rsi_bot.py --cek            # tampilkan RSI semua koin
+sudo -u rsibot venv/bin/python rsi_bot.py --test-telegram  # kirim pesan uji
 ```
 
 Lanjutkan hanya jika tabel RSI muncul dan pesan uji masuk ke Telegram.
 
 ### 6. Jalankan sebagai service
 
-Jalankan dari dalam folder bot. Perintah pertama otomatis menyesuaikan user dan path (termasuk jika Anda login sebagai `root`).
-
 ```bash
-sed -e "s|^User=.*|User=$(whoami)|" -e "s|/home/ubuntu/rsi-bot|$(pwd)|g" rsi-bot.service | sudo tee /etc/systemd/system/rsi-bot.service
+sudo cp rsi-bot.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable rsi-bot
-sudo systemctl restart rsi-bot
+sudo systemctl enable --now rsi-bot
 sudo systemctl status rsi-bot
 ```
 
-Status `active (running)` berarti bot sudah berjalan. Untuk mencoba tanpa service, jalankan `venv/bin/python rsi_bot.py` dan hentikan dengan `Ctrl+C`.
+Status `active (running)` berarti bot sudah berjalan. Jalankan bot lewat service, bukan manual, karena hanya service yang punya folder untuk menyimpan `state.json`.
+
+## Pindah dari instalasi lama
+
+Jika bot sudah berjalan dari `~/rsi-bot`, hentikan dulu dengan `sudo systemctl stop rsi-bot`, lalu kerjakan langkah 2 sampai 5. Di langkah 4, ganti `sudo cp env.example .env` dengan `sudo cp ~/rsi-bot/.env .env`. Agar sinyal yang sudah terkirim tidak dikirim ulang, salin juga statusnya (lewati jika file itu tidak ada):
+
+```bash
+sudo install -d -o rsibot -g rsibot -m 750 /var/lib/rsi-bot
+sudo install -o rsibot -g rsibot -m 600 ~/rsi-bot/state.json /var/lib/rsi-bot/state.json
+```
+
+Lanjutkan ke langkah 6, lalu `sudo systemctl restart rsi-bot`. Setelah bot baru terbukti berjalan, hapus folder lama karena masih menyimpan token.
+
+## Keamanan service
+
+| Aspek | Pengaturan |
+|-------|------------|
+| User | `rsibot`, tanpa shell login dan tanpa hak root |
+| Kode | Milik `root`, hanya bisa dibaca bot |
+| Token (`.env`) | `root:rsibot`, mode `640` |
+| Data yang bisa ditulis | Hanya `/var/lib/rsi-bot` (dan `/tmp` pribadi) |
+| Tahap 1 (aktif) | `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`, `ProtectHome`, tanpa capability |
+| Tahap 2 (opsional) | Pembatasan system call dan lainnya, ada di bagian bawah `rsi-bot.service` |
+
+Setelah tahap 1 berjalan normal, buka `/etc/systemd/system/rsi-bot.service`, aktifkan baris tahap 2, lalu jalankan `sudo systemctl daemon-reload && sudo systemctl restart rsi-bot` dan pantau log. Jika bot gagal start, beri `#` lagi pada baris tersebut.
 
 ## Konfigurasi (`.env`)
 
@@ -131,10 +154,15 @@ Status `active (running)` berarti bot sudah berjalan. Untuk mencoba tanpa servic
 | Restart (setelah mengubah `.env`) | `sudo systemctl restart rsi-bot` |
 | Hentikan | `sudo systemctl stop rsi-bot` |
 
-Memperbarui ke versi terbaru:
+Memperbarui ke versi terbaru (menimpa `rsi-bot.service`, jadi aktifkan lagi tahap 2 jika dipakai):
 
 ```bash
-cd ~/rsi-bot && git pull && venv/bin/pip install -r requirements.txt && sudo systemctl restart rsi-bot
+cd /opt/rsi-bot
+sudo git pull
+sudo venv/bin/pip install -r requirements.txt
+sudo cp rsi-bot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl restart rsi-bot
 ```
 
 ## Cara kerja
@@ -168,6 +196,9 @@ Jika `TOP_N` besar sehingga butuh halaman tambahan, tiap halaman menambah 1 requ
 | `Gagal memperbarui ranking` dengan kode `429` | Isi `COINGECKO_API_KEY` atau perbesar `RANKING_INTERVAL` |
 | `⚠️ Bot RSI bermasalah` | Lihat penyebabnya di `journalctl -u rsi-bot -n 50`. Jika jaringan atau Telegram mati total, peringatan tidak bisa terkirim |
 | `Bot ini butuh Python 3.10` | Cek dengan `python3 --version`. Perbarui Python atau OS, lalu buat ulang venv dengan `rm -rf venv` dan ulangi langkah 3 |
+| `status=217/USER` | User `rsibot` belum dibuat, lihat langkah 2 |
+| `Tidak bisa membaca .../.env` | Jalankan dengan `sudo -u rsibot`, dan pastikan `.env` bermode `640` dengan grup `rsibot` |
+| `Permission denied` pada file kode setelah update | `sudo chmod -R a+rX /opt/rsi-bot` lalu `sudo chmod 640 /opt/rsi-bot/.env` |
 | `Konfigurasi ... tidak valid` | Perbaiki nilai tersebut di `.env`, komentar ditulis di baris terpisah |
 | Tidak ada notifikasi | Wajar jika tidak ada koin yang oversold. Cek dengan `--cek` |
 

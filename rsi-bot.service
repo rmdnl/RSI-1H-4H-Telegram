@@ -4,12 +4,44 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# Ganti User dan path sesuai VPS
-User=ubuntu
-WorkingDirectory=/home/ubuntu/rsi-bot
-ExecStart=/home/ubuntu/rsi-bot/venv/bin/python rsi_bot.py
+# User khusus tanpa login, buat dengan perintah di README
+User=rsibot
+Group=rsibot
+WorkingDirectory=/opt/rsi-bot
+ExecStart=/opt/rsi-bot/venv/bin/python rsi_bot.py
 Restart=always
 RestartSec=10
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+# Satu-satunya folder yang bisa ditulis bot: /var/lib/rsi-bot (untuk state.json)
+StateDirectory=rsi-bot
+StateDirectoryMode=0750
+UMask=0077
+
+# --- Hardening tahap 1: hak akses dan filesystem ---
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+
+# --- Hardening tahap 2: aktifkan setelah tahap 1 berjalan normal ---
+# Hapus tanda # lalu daemon-reload dan restart. Cek log setelahnya.
+#RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+#RestrictNamespaces=true
+#RestrictRealtime=true
+#LockPersonality=true
+#MemoryDenyWriteExecute=true
+#SystemCallArchitectures=native
+#SystemCallFilter=@system-service
 
 [Install]
 WantedBy=multi-user.target
