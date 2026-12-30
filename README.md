@@ -1,1 +1,148 @@
-# RSI-1H-4H-Telegram
+# RSI 1H & 4H Telegram Alert
+
+Bot Python ringan yang memantau **RSI 14** pada 20 koin crypto dengan market cap teratas (pair USDT, Binance Spot), lalu mengirim notifikasi Telegram saat oversold.
+
+Bot ini **hanya memberi notifikasi**. Ia tidak melakukan order dan tidak membutuhkan API key Binance.
+
+## Kondisi notifikasi
+
+Notifikasi dikirim jika **salah satu** kondisi terpenuhi:
+
+| Timeframe | Kondisi |
+|-----------|---------|
+| 1H | RSI 14 < 25 |
+| 4H | RSI 14 < 30 |
+
+Contoh pesan:
+
+```
+🔻 RSI OVERSOLD
+
+#3 BNB/USDT | TF 1H
+RSI 14: 23.41 (di bawah 25)
+Harga: 612.4 USDT
+```
+
+*(angka di atas hanya ilustrasi)*
+
+## Fitur
+
+- Daftar koin mengikuti ranking market cap dari CoinGecko, diperbarui tiap 15 menit
+- Stablecoin tidak dihitung dalam ranking dan tidak di-scan
+- Token wrapped/staking (WBTC, WBETH, STETH, WSTETH, WEETH, BNSOL) dikecualikan
+- Koin tanpa pair USDT di Binance Spot diganti peringkat berikutnya
+- Maksimal satu notifikasi per koin, per timeframe, per candle (tetap berlaku setelah restart)
+- Menangani rate limit Binance (HTTP 429/418 dan header weight)
+- Satu dependensi: `requests`
+
+## Kebutuhan
+
+- Python 3.8 atau lebih baru
+- Bot Telegram (token dan chat ID)
+- Opsional tetapi disarankan: [Demo API key CoinGecko](https://www.coingecko.com/en/api/pricing) (gratis)
+
+## Instalasi (Ubuntu)
+
+```bash
+sudo apt update
+sudo apt install -y git python3-venv
+cd ~
+git clone https://github.com/rmdnl/RSI-1H-4H-Telegram.git rsi-bot
+cd rsi-bot
+python3 -m venv venv
+venv/bin/pip install requests
+cp env.example .env
+nano .env
+```
+
+## Menyiapkan Telegram
+
+1. Chat [@BotFather](https://t.me/BotFather), kirim `/newbot`, lalu salin **token** yang diberikan.
+2. Kirim satu pesan ke bot baru Anda.
+3. Buka `https://api.telegram.org/bot<TOKEN>/getUpdates` dan salin angka `chat.id`.
+4. Isi keduanya di `.env`.
+
+## Konfigurasi (`.env`)
+
+| Variabel | Default | Keterangan |
+|----------|---------|------------|
+| `TELEGRAM_BOT_TOKEN` | - | **Wajib.** Token dari BotFather |
+| `TELEGRAM_CHAT_ID` | - | **Wajib.** Tujuan notifikasi |
+| `COINGECKO_API_KEY` | kosong | Demo API key CoinGecko |
+| `TOP_N` | `20` | Jumlah koin yang di-scan |
+| `RSI_PERIOD` | `14` | Periode RSI |
+| `RSI_1H_BELOW` | `25` | Batas RSI timeframe 1H |
+| `RSI_4H_BELOW` | `30` | Batas RSI timeframe 4H |
+| `SCAN_INTERVAL` | `60` | Jeda antar scan dalam detik (minimal 15) |
+| `RANKING_INTERVAL` | `900` | Jeda pembaruan ranking dalam detik (minimal 300) |
+| `CLOSED_CANDLE_ONLY` | `false` | `true` = hanya menghitung candle yang sudah close |
+| `EXCLUDE_SYMBOLS` | kosong | Koin tambahan yang dikecualikan, contoh `PAXG,XAUT` |
+| `BINANCE_URL` | `https://data-api.binance.vision` | Endpoint data pasar publik Binance |
+
+## Menjalankan
+
+```bash
+venv/bin/python rsi_bot.py --cek            # tampilkan RSI semua koin, tanpa Telegram
+venv/bin/python rsi_bot.py --test-telegram  # kirim pesan uji
+venv/bin/python rsi_bot.py                  # jalankan bot
+```
+
+## Menjalankan sebagai service (systemd)
+
+File `rsi-bot.service` memakai user `ubuntu` dan folder `/home/ubuntu/rsi-bot`. Jika berbeda, ubah `User`, `WorkingDirectory`, dan `ExecStart` terlebih dahulu.
+
+```bash
+sudo cp rsi-bot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now rsi-bot
+```
+
+| Keperluan | Perintah |
+|-----------|----------|
+| Lihat status | `sudo systemctl status rsi-bot` |
+| Lihat log | `journalctl -u rsi-bot -f` |
+| Restart (setelah mengubah `.env`) | `sudo systemctl restart rsi-bot` |
+| Hentikan | `sudo systemctl stop rsi-bot` |
+
+Memperbarui ke versi terbaru:
+
+```bash
+cd ~/rsi-bot && git pull && sudo systemctl restart rsi-bot
+```
+
+## Cara kerja
+
+1. Mengambil daftar market cap dan daftar stablecoin dari CoinGecko.
+2. Mencocokkannya dengan pair USDT yang aktif di Binance. Koin dengan selisih harga lebih dari 10% antara kedua sumber dilewati, untuk menghindari ticker yang sama tetapi koinnya berbeda.
+3. Mengambil 200 candle per koin untuk tiap timeframe, lalu menghitung RSI dengan smoothing Wilder.
+4. Mengirim notifikasi jika RSI di bawah batas.
+
+Secara default RSI dihitung termasuk candle yang **masih berjalan**, sehingga nilainya bisa berubah sebelum candle close. Jika kondisi masih terpenuhi di candle berikutnya, notifikasi dikirim lagi.
+
+## Pemakaian rate limit (pengaturan default)
+
+| API | Pemakaian | Batas |
+|-----|-----------|-------|
+| Binance, scan | ±80 weight per menit (20 koin × 2 timeframe × weight 2) | 6.000 weight per menit per IP |
+| Binance, pembaruan ranking | ±24 weight tiap 15 menit | sama |
+| CoinGecko | 2 request tiap 15 menit (±5.800 per bulan) | Demo plan: 100 per menit, 10.000 per bulan |
+
+Menurunkan `RANKING_INTERVAL` di bawah sekitar 600 detik dapat menghabiskan kuota bulanan CoinGecko.
+
+## Troubleshooting
+
+| Gejala | Solusi |
+|--------|--------|
+| `Isi TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID` | Pastikan file `.env` ada di folder yang sama dengan `rsi_bot.py` dan sudah terisi |
+| `Telegram menolak (HTTP 401)` | Token salah |
+| `Telegram menolak (HTTP 400)` atau `403` | Periksa chat ID, dan pastikan Anda sudah mengirim pesan ke bot |
+| `Gagal memperbarui ranking` dengan kode `429` | Isi `COINGECKO_API_KEY` atau perbesar `RANKING_INTERVAL` |
+| Tidak ada notifikasi | Wajar jika tidak ada koin yang oversold. Cek dengan `--cek` |
+
+## Keamanan
+
+Jangan commit file `.env`, karena berisi token bot. Jika token pernah terpublikasi, buat ulang lewat @BotFather (`/revoke`).
+
+## Disclaimer
+
+Bot ini hanya alat bantu pemantauan, bukan saran finansial. RSI oversold tidak menjamin harga akan naik. Keputusan trading sepenuhnya tanggung jawab pengguna.
