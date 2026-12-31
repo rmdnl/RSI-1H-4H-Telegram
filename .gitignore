@@ -7,6 +7,9 @@ state.json
 state.tmp
 state.corrupt-*.json
 status.json
+signals.csv
+signals.corrupt-*.csv
+*.tmp-csv
 *.log
 
 # Python
