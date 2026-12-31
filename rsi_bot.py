@@ -10,10 +10,13 @@ Pemakaian:
     python3 rsi_bot.py                  jalankan bot
     python3 rsi_bot.py --cek            tampilkan RSI semua koin sekali, tanpa Telegram
     python3 rsi_bot.py --test-telegram  kirim pesan uji ke Telegram
+    python3 rsi_bot.py --hasil          ringkasan hasil sinyal dari signals.csv
 """
+import csv
 import json
 import logging
 import os
+import statistics
 import sys
 import time
 from pathlib import Path
@@ -90,6 +93,8 @@ SCAN_INTERVAL = max(15, env_num("SCAN_INTERVAL", 60, int, 1, 86400))           #
 RANKING_INTERVAL = max(300, env_num("RANKING_INTERVAL", 900, int, 1, 86400))   # detik
 CLOSED_CANDLE_ONLY = env_bool("CLOSED_CANDLE_ONLY", False)
 ERROR_ALERT = env_bool("ERROR_ALERT", True)
+EXIT_ALERT = env_bool("EXIT_ALERT", True)
+SIGNAL_LOG = env_bool("SIGNAL_LOG", True)
 
 CANDLE_LIMIT = 200        # cukup agar RSI Wilder sama dengan chart; weight tetap 2
 WEIGHT_SOFT_LIMIT = 3000  # batas Binance 6000/menit per IP, bot berhenti di separuhnya
@@ -101,6 +106,8 @@ MAX_FAILS = 3                 # gagal berturut-turut sebelum siklus scan dihenti
 ERROR_ALERT_AFTER = 600       # detik bermasalah terus sebelum kirim peringatan
 PAGE_SIZE = 250               # maksimum per halaman CoinGecko
 MAX_PAGES = 4                 # cari paling jauh sampai peringkat 1000
+CANDLE_MS = {"1h": 3_600_000, "4h": 14_400_000}
+ARM_EXPIRY = 50               # candle; sinyal lebih lama dari ini tidak ditunggu lagi "keluar"-nya
 # Jeda minimum antar pesan: chat pribadi 1 per detik, grup/channel 20 per menit
 TELEGRAM_GAP = 3.1 if TELEGRAM_CHAT_ID.startswith(("-", "@")) else 1.1
 
@@ -254,14 +261,20 @@ def rsi(closes, period=RSI_PERIOD):
 
 
 def read_rsi(symbol, interval):
-    """Kembalikan (rsi, waktu_buka_candle, harga_close)."""
+    """Kembalikan (rsi, candle, harga, rsi_close, candle_close).
+
+    Dua nilai terakhir dihitung hanya dari candle yang sudah close.
+    """
     klines = binance_get("/api/v3/klines",
                          {"symbol": symbol, "interval": interval, "limit": CANDLE_LIMIT})
-    if CLOSED_CANDLE_ONLY and klines and klines[-1][6] > time.time() * 1000:
-        klines = klines[:-1]
+    closed = klines[:-1] if klines and klines[-1][6] > time.time() * 1000 else klines
+    if CLOSED_CANDLE_ONLY:
+        klines = closed
     if len(klines) < MIN_CANDLES:
-        return None, 0, ""
-    return rsi([float(k[4]) for k in klines]), klines[-1][0], klines[-1][4]
+        return None, 0, "", None, 0
+    closed_value = rsi([float(k[4]) for k in closed]) if len(closed) >= MIN_CANDLES else None
+    return (rsi([float(k[4]) for k in klines]), klines[-1][0], klines[-1][4],
+            closed_value, closed[-1][0] if closed else 0)
 
 
 # ---------------------------------------------------------------- Telegram
@@ -327,6 +340,7 @@ def deliver(text):
 # ---------------------------------------------------------------- Scan
 
 def valid_entry(key, value):
+    key = key.removesuffix(":arm")  # ":arm" = menunggu keluar dari oversold
     return key.endswith(("USDT:1h", "USDT:4h")) and type(value) is int and value > 0
 
 
@@ -388,18 +402,36 @@ def fmt_price(value):
     return value.rstrip("0").rstrip(".") if "." in value else value
 
 
-def scan(universe, state):
-    """Scan semua koin dan kirim alert. Maksimal 1 alert per koin per timeframe per candle.
+def build_jobs(universe, state):
+    """(rank, symbol, interval, batas). rank None = koin di luar daftar yang masih ditunggu."""
+    jobs = [(r, s, i, t) for r, s in universe for i, t in TIMEFRAMES]
+    if not EXIT_ALERT:
+        return jobs
+    now_ms = time.time() * 1000
+    listed = {(s, i) for _, s in universe for i, _ in TIMEFRAMES}
+    for interval, threshold in TIMEFRAMES:
+        for key in [k for k in state if k.endswith(f":{interval}:arm")]:
+            symbol = key.split(":")[0]
+            if now_ms - state[key] > ARM_EXPIRY * CANDLE_MS[interval]:
+                del state[key]
+            elif (symbol, interval) not in listed and symbol[:-4] not in EXCLUDE_SYMBOLS:
+                jobs.append((None, symbol, interval, threshold))
+    return jobs
+
+
+def scan(universe, state, journal=None):
+    """Scan semua koin dan kirim sinyal. Maksimal 1 sinyal oversold per koin per timeframe
+    per candle, dan 1 sinyal keluar setelahnya.
 
     Mengembalikan (sinyal_baru, sinyal_terkirim, masalah_data_pasar_atau_None).
     """
-    alerts = []  # (kunci_state, candle, teks)
-    jobs = [(r, s, i, t) for r, s in universe for i, t in TIMEFRAMES]
+    entries, exits = [], []  # (kunci_state, candle, teks, data_catatan)
+    jobs = build_jobs(universe, state)
     failed = streak = 0
     last_error = ""
     for rank, symbol, interval, threshold in jobs:
         try:
-            value, candle, price = read_rsi(symbol, interval)
+            value, candle, price, closed_value, closed_candle = read_rsi(symbol, interval)
         except Exception as e:  # satu koin gagal tidak menghentikan yang lain
             failed, streak, last_error = failed + 1, streak + 1, describe(e)
             log.warning("%s %s gagal: %s", symbol, interval, last_error)
@@ -408,25 +440,184 @@ def scan(universe, state):
                 break
             continue
         streak = 0
-        key = f"{symbol}:{interval}"
-        if value is None or value >= threshold or state.get(key) == candle:
+        if value is None:
             continue
-        alerts.append((key, candle,
-                       f"#{rank} {symbol[:-4]}/USDT | TF {interval.upper()}\n"
-                       f"RSI {RSI_PERIOD}: {value:.2f} (di bawah {threshold:g})\n"
-                       f"Harga: {fmt_price(price)} USDT"))
+        key = f"{symbol}:{interval}"
+        title = (f"#{rank} " if rank else "") + f"{symbol[:-4]}/USDT | TF {interval.upper()}"
+        armed = state.get(key + ":arm") if EXIT_ALERT else None
+
+        if value < threshold:
+            if rank and state.get(key) != candle:
+                entries.append((key, candle,
+                                f"{title}\nRSI {RSI_PERIOD}: {value:.2f} (di bawah {threshold:g})\n"
+                                f"Harga: {fmt_price(price)} USDT",
+                                (symbol, interval, "oversold", value, price)))
+        # Keluar: candle yang close SETELAH sinyal oversold berada di atas batas lagi
+        elif (armed and closed_value is not None and closed_candle >= armed
+              and closed_value >= threshold):
+            exits.append((key, candle,
+                          f"{title}\nRSI {RSI_PERIOD} saat close: {closed_value:.2f} "
+                          f"(kembali ke {threshold:g} atau lebih)\nHarga: {fmt_price(price)} USDT",
+                          (symbol, interval, "keluar", closed_value, price)))
 
     sent = 0
-    for i in range(0, len(alerts), 15):  # jaga di bawah 4096 karakter per pesan
-        batch = alerts[i:i + 15]
-        if not send_telegram("🔻 RSI OVERSOLD\n\n" + "\n\n".join(a[2] for a in batch)):
-            break  # sisanya dicoba lagi pada scan berikutnya
-        state.update({key: candle for key, candle, _ in batch})
-        save_state(state)
-        sent += len(batch)
+    for kind, header, items in (("oversold", "🔻 RSI OVERSOLD", entries),
+                                ("keluar", "🔺 KELUAR DARI OVERSOLD", exits)):
+        for i in range(0, len(items), 15):  # jaga di bawah 4096 karakter per pesan
+            batch = items[i:i + 15]
+            if not send_telegram(header + "\n\n" + "\n\n".join(a[2] for a in batch)):
+                break  # sisanya dicoba lagi pada scan berikutnya
+            for key, candle, _, record in batch:
+                if kind == "oversold":
+                    state[key] = candle
+                    if EXIT_ALERT:
+                        state[key + ":arm"] = candle
+                else:
+                    state.pop(key + ":arm", None)
+                if journal:
+                    journal.add(*record)
+            save_state(state)
+            if journal:
+                journal.save()
+            sent += len(batch)
 
     broken = streak >= MAX_FAILS or failed * 2 > len(jobs)
-    return len(alerts), sent, f"scan Binance gagal ({last_error})" if broken else None
+    found = len(entries) + len(exits)
+    return found, sent, f"scan Binance gagal ({last_error})" if broken else None
+
+
+# ---------------------------------------------------------------- Catatan hasil sinyal
+
+OUTCOMES = (("4j", 4 * 3600), ("24j", 24 * 3600))
+LOG_FIELDS = ["ts", "waktu", "pair", "tf", "jenis", "rsi", "harga",
+              "harga_4j", "ubah_4j_pct", "harga_24j", "ubah_24j_pct"]
+
+
+def valid_row(row):
+    try:
+        return (set(row) == set(LOG_FIELDS) and None not in row.values()
+                and float(row["ts"]) > 0 and float(row["harga"]) > 0)
+    except ValueError:
+        return False
+
+
+class SignalLog:
+    """signals.csv: satu baris per sinyal terkirim, dilengkapi harga 4 dan 24 jam kemudian."""
+
+    def __init__(self, path):
+        self.path, self.rows = path, []
+        self.locked = self.dirty = False
+        self.ok = True
+        try:
+            with open(path, newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                rows = list(reader)
+                header = reader.fieldnames
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, csv.Error) as e:
+            if isinstance(e, OSError):
+                self.locked, self.ok = True, False
+                log.error("%s tidak bisa dibaca, file tidak akan ditimpa: %s", path, e)
+                return
+            rows, header = [], None
+        self.rows = [r for r in rows if valid_row(r)]
+        if header == LOG_FIELDS and len(self.rows) == len(rows):
+            return
+        backup = path.with_name(f"signals.corrupt-{time.strftime('%Y%m%d-%H%M%S')}.csv")
+        try:
+            path.replace(backup)
+            self.dirty = True
+            log.error("%s rusak atau formatnya berubah. Cadangan: %s", path, backup.name)
+        except OSError as e:
+            self.locked, self.ok = True, False
+            log.error("%s rusak dan gagal dicadangkan, dibiarkan: %s", path, e)
+
+    def add(self, symbol, interval, kind, value, price):
+        now = time.time()
+        row = dict.fromkeys(LOG_FIELDS, "")
+        row.update(ts=str(int(now)), waktu=clock_text(now), pair=symbol, tf=interval,
+                   jenis=kind, rsi=f"{value:.2f}", harga=fmt_price(price))
+        self.rows.append(row)
+        self.dirty = True
+
+    def update_outcomes(self, limit=10):
+        """Isi harga setelah 4/24 jam. Dibatasi per siklus supaya tetap ringan."""
+        now = time.time()
+        for row in self.rows:
+            for label, delay in OUTCOMES:
+                target = int(float(row["ts"])) + delay
+                if row[f"harga_{label}"] or now < target + 60:
+                    continue
+                if limit <= 0:
+                    return
+                limit -= 1
+                try:
+                    klines = binance_get("/api/v3/klines", {
+                        "symbol": row["pair"], "interval": "1m",
+                        "startTime": target * 1000, "limit": 1})
+                except Exception as e:
+                    if getattr(getattr(e, "response", None), "status_code", 0) != 400:
+                        log.warning("Harga hasil sinyal belum bisa diambil: %s", describe(e))
+                        return  # coba lagi di siklus berikutnya
+                    klines = []  # pair sudah tidak ada
+                # hanya pakai candle yang dekat dengan waktu target (10 menit)
+                if klines and klines[0][0] - target * 1000 <= 600_000:
+                    price = fmt_price(klines[0][1])
+                    change = (float(price) / float(row["harga"]) - 1) * 100
+                    row[f"harga_{label}"], row[f"ubah_{label}_pct"] = price, f"{change:.2f}"
+                elif klines or now - target > 3600:
+                    row[f"harga_{label}"] = "n/a"
+                else:
+                    continue
+                self.dirty = True
+
+    def save(self):
+        if self.locked or not self.dirty:
+            return
+        try:
+            tmp = self.path.with_suffix(".tmp-csv")
+            with open(tmp, "w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=LOG_FIELDS)
+                writer.writeheader()
+                writer.writerows(self.rows)
+                f.flush()
+                os.fsync(f.fileno())
+            tmp.replace(self.path)
+            self.dirty, self.ok = False, True
+        except OSError as e:
+            self.ok = False
+            log.error("Tidak bisa menulis %s: %s", self.path, e)
+
+
+def summarize(rows):
+    """Teks ringkasan perubahan harga setelah sinyal, per jenis dan timeframe."""
+    if not rows:
+        return "Belum ada sinyal tercatat."
+    lines = [f"{'JENIS':<10}{'TF':<4}{'SINYAL':>7}{'SETELAH':>9}{'DATA':>6}"
+             f"{'RATA2':>9}{'MEDIAN':>9}{'NAIK':>7}"]
+    for kind, interval in sorted({(r["jenis"], r["tf"]) for r in rows}):
+        group = [r for r in rows if (r["jenis"], r["tf"]) == (kind, interval)]
+        for label, _ in OUTCOMES:
+            changes = []
+            for row in group:
+                try:
+                    changes.append(float(row[f"ubah_{label}_pct"]))
+                except ValueError:
+                    pass  # belum waktunya atau n/a
+            text = f"{kind:<10}{interval.upper():<4}{len(group):>7}{label:>9}{len(changes):>6}"
+            if changes:
+                up = 100 * sum(c > 0 for c in changes) / len(changes)
+                text += (f"{statistics.mean(changes):>+8.2f}%{statistics.median(changes):>+8.2f}%"
+                         f"{up:>6.0f}%")
+            lines.append(text)
+    lines.append("\nPerubahan dihitung dari harga saat sinyal, belum termasuk fee. "
+                 "NAIK = persentase sinyal yang harganya lebih tinggi.")
+    return "\n".join(lines)
+
+
+def data_path(name):
+    return STATE_FILE.with_name(name)
 
 
 class Health:
@@ -473,7 +664,7 @@ def report_delivery():
             telegram["outage"] = None
 
 
-def write_status(problem, pending):
+def write_status(problem, pending, journal_ok=True):
     """Indikator kesehatan terpisah untuk data pasar, Telegram, dan state."""
     status = {
         "updated": clock_text(time.time()),
@@ -486,6 +677,7 @@ def write_status(problem, pending):
             "pending_signals": pending,
         },
         "state": {"ok": state_ok},
+        "signal_log": {"ok": journal_ok},
     }
     try:
         STATE_FILE.with_name("status.json").write_text(json.dumps(status, indent=2))
@@ -515,6 +707,7 @@ def run():
     state = load_state()
     save_state(state)  # ketahui sejak awal jika tidak bisa ditulis
     health = Health()
+    journal = SignalLog(data_path("signals.csv")) if SIGNAL_LOG else None
     universe, next_ranking, ranking_fails, ranking_error = [], 0.0, 0, ""
     last_ranking_ok = time.time()
     while True:
@@ -538,7 +731,7 @@ def run():
 
         problem, pending = None, 0
         if universe:
-            found, sent, problem = scan(universe, state)
+            found, sent, problem = scan(universe, state, journal)
             pending = found - sent
             log.info("Scan %s koin selesai %.1f detik: %s sinyal baru, %s terkirim, %s tertunda",
                      len(universe), time.time() - started, found, sent, pending)
@@ -546,9 +739,15 @@ def run():
             problem = f"daftar koin belum bisa diambil ({ranking_error})"
         elif not problem and started - last_ranking_ok > max(3600, 3 * RANKING_INTERVAL):
             problem = f"ranking tidak diperbarui ({ranking_error})"
-        health.update(problem or (None if state_ok else "state.json tidak bisa dibaca/ditulis"))
+        if journal:
+            journal.update_outcomes()
+            journal.save()
+        journal_ok = journal.ok if journal else True
+        local_problem = (None if state_ok else "state.json tidak bisa dibaca/ditulis") or (
+            None if journal_ok else "signals.csv tidak bisa dibaca/ditulis")
+        health.update(problem or local_problem)
         report_delivery()
-        write_status(problem, pending)
+        write_status(problem, pending, journal_ok)
         time.sleep(max(1.0, SCAN_INTERVAL - (time.time() - started)))
 
 
@@ -556,6 +755,16 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if "--cek" in sys.argv:
         return check_once()
+    if "--hasil" in sys.argv:
+        journal_path = data_path("signals.csv")
+        if not journal_path.exists():
+            sys.exit(f"Belum ada catatan sinyal di {journal_path}")
+        try:
+            with open(journal_path, newline="", encoding="utf-8") as f:
+                rows = [r for r in csv.DictReader(f) if valid_row(r)]
+        except (OSError, ValueError, csv.Error) as e:
+            sys.exit(f"Tidak bisa membaca {journal_path}: {e}")
+        return print(summarize(rows))
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         sys.exit("Isi TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID di file .env")
     if "--test-telegram" in sys.argv:

@@ -25,6 +25,30 @@ Harga: 612.4 USDT
 
 *(angka di atas hanya ilustrasi)*
 
+## Sinyal keluar dari oversold
+
+Setelah sinyal oversold terkirim, bot mengirim satu pesan `🔺 KELUAR DARI OVERSOLD` ketika sebuah candle **close** dengan RSI kembali ke batas atau lebih. Konfirmasi saat close membuat pesannya tidak bolak-balik, tetapi datang paling cepat di akhir candle (1H atau 4H).
+
+- Hanya untuk koin yang sinyal oversold-nya sudah terkirim
+- Koin yang keluar dari daftar peringkat tetap dipantau sampai sinyal keluarnya terkirim
+- Penantian berakhir setelah 50 candle tanpa sinyal keluar
+
+Sinyal ini bukan tanda bahwa harga pasti berbalik naik.
+
+## Catatan hasil sinyal
+
+Setiap sinyal terkirim dicatat di `signals.csv`, lalu dilengkapi harga 4 jam dan 24 jam kemudian. Ringkasannya:
+
+```bash
+cd /opt/rsi-bot
+sudo -u rsibot env STATE_DIRECTORY=/var/lib/rsi-bot venv/bin/python rsi_bot.py --hasil
+sudo cat /var/lib/rsi-bot/signals.csv   # data mentah
+```
+
+Instalasi tanpa systemd cukup menjalankan `venv/bin/python rsi_bot.py --hasil`.
+
+Kumpulkan puluhan sinyal dulu sebelum menyimpulkan. Sinyal dari satu kejadian pasar (banyak koin turun bersamaan) cenderung bergerak searah, sehingga tidak bisa dianggap bukti yang berdiri sendiri.
+
 ## Fitur
 
 - Daftar koin mengikuti ranking market cap dari CoinGecko, diperbarui tiap 15 menit
@@ -144,6 +168,8 @@ Setelah tahap 1 berjalan normal, buka `/etc/systemd/system/rsi-bot.service`, akt
 | `RANKING_INTERVAL` | `900` | Jeda pembaruan ranking dalam detik (minimal 300) |
 | `CLOSED_CANDLE_ONLY` | `false` | `true` = hanya menghitung candle yang sudah close |
 | `ERROR_ALERT` | `true` | Kirim peringatan jika bot bermasalah |
+| `EXIT_ALERT` | `true` | Kirim sinyal keluar dari oversold |
+| `SIGNAL_LOG` | `true` | Catat sinyal dan hasilnya ke `signals.csv` |
 | `EXCLUDE_SYMBOLS` | kosong | Koin tambahan yang dikecualikan, contoh `PAXG` |
 | `BINANCE_URL` | `https://data-api.binance.vision` | Endpoint data pasar publik Binance |
 
