@@ -27,7 +27,7 @@ Harga: 612.4 USDT
 
 ## Sinyal keluar dari oversold
 
-Setelah sinyal oversold terkirim, bot mengirim satu pesan `🔺 KELUAR DARI OVERSOLD` ketika sebuah candle **close** dengan RSI kembali ke batas atau lebih. Konfirmasi saat close membuat pesannya tidak bolak-balik, tetapi datang paling cepat di akhir candle (1H atau 4H).
+Setelah sinyal oversold terkirim, bot mengirim satu pesan `🔺 KELUAR DARI OVERSOLD` ketika sebuah candle **close** dengan RSI kembali ke batas atau lebih. Konfirmasi saat close membuat pesannya tidak bolak-balik, tetapi datang paling cepat di akhir candle (1H atau 4H). Jika candle berikutnya sudah oversold lagi, pesan keluar tetap dikirim dan diberi keterangan.
 
 - Hanya untuk koin yang sinyal oversold-nya sudah terkirim
 - Koin yang keluar dari daftar peringkat tetap dipantau sampai sinyal keluarnya terkirim
@@ -46,6 +46,8 @@ sudo cat /var/lib/rsi-bot/signals.csv   # data mentah
 ```
 
 Instalasi tanpa systemd cukup menjalankan `venv/bin/python rsi_bot.py --hasil`.
+
+Catatan yang gagal ditulis ke `signals.csv` disimpan sementara di `state.json`, lalu dimasukkan setelah penulisan berhasil, termasuk setelah restart.
 
 Kumpulkan puluhan sinyal dulu sebelum menyimpulkan. Sinyal dari satu kejadian pasar (banyak koin turun bersamaan) cenderung bergerak searah, sehingga tidak bisa dianggap bukti yang berdiri sendiri.
 
@@ -245,6 +247,7 @@ Jika `TOP_N` besar sehingga butuh halaman tambahan, tiap halaman menambah 1 requ
 | `Tidak bisa membaca .../.env` | Jalankan dengan `sudo -u rsibot`, dan pastikan `.env` bermode `640` dengan grup `rsibot` |
 | `Permission denied` pada file kode setelah update | `sudo chmod -R a+rX /opt/rsi-bot` lalu `sudo chmod 640 /opt/rsi-bot/.env` |
 | `state.json rusak` | File lama disimpan sebagai `state.corrupt-<waktu>.json` di `/var/lib/rsi-bot`. Bot tetap berjalan |
+| `state.json terkunci` atau `sinyal ditahan` | File tidak bisa dibaca atau dicadangkan. Perbaiki dengan `sudo chown -R rsibot:rsibot /var/lib/rsi-bot`, lalu restart |
 | `Pengiriman Telegram gagal sejak ...` di log | Periksa token, chat ID, dan koneksi. Uji dengan `--test-telegram` |
 | `Konfigurasi ... tidak valid` | Perbaiki nilai tersebut di `.env`, komentar ditulis di baris terpisah |
 | Tidak ada notifikasi | Wajar jika tidak ada koin yang oversold. Cek dengan `--cek` |

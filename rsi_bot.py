@@ -108,6 +108,8 @@ PAGE_SIZE = 250               # maksimum per halaman CoinGecko
 MAX_PAGES = 4                 # cari paling jauh sampai peringkat 1000
 CANDLE_MS = {"1h": 3_600_000, "4h": 14_400_000}
 ARM_EXPIRY = 50               # candle; sinyal lebih lama dari ini tidak ditunggu lagi "keluar"-nya
+OUTBOX = "_outbox"            # kunci di state.json: catatan yang belum masuk signals.csv
+OUTBOX_LIMIT = 1000
 # Jeda minimum antar pesan: chat pribadi 1 per detik, grup/channel 20 per menit
 TELEGRAM_GAP = 3.1 if TELEGRAM_CHAT_ID.startswith(("-", "@")) else 1.1
 
@@ -354,16 +356,25 @@ def load_state():
     except OSError as e:
         state_locked, state_ok = True, False
         log.error("%s tidak bisa dibaca, file tidak akan ditimpa: %s", STATE_FILE, e)
+        state_notice = ("⚠️ state.json tidak bisa dibaca. Pengiriman sinyal ditahan. "
+                        "Perbaiki izin file lalu restart bot.")
         return {}
 
     try:
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("isinya bukan objek JSON")
+        outbox = data.pop(OUTBOX, [])
+        if not isinstance(outbox, list):
+            outbox = [outbox]
+        rows = [r for r in outbox if isinstance(r, dict) and valid_row(r)]
         state = {k: v for k, v in data.items() if valid_entry(k, v)}
-        if len(state) == len(data):
+        invalid = len(data) - len(state) + len(outbox) - len(rows)
+        if rows:
+            state[OUTBOX] = rows
+        if not invalid:
             return state
-        reason = f"{len(data) - len(state)} entri tidak valid"
+        reason = f"{invalid} entri tidak valid"
     except ValueError as e:  # termasuk JSON terpotong dan byte bukan UTF-8
         state, reason = {}, str(e)
 
@@ -375,8 +386,9 @@ def load_state():
         state_locked, state_ok = True, False
         saved = f"Gagal membuat cadangan ({e.strerror}), file asli dibiarkan"
     log.error("%s rusak: %s. %s", STATE_FILE, reason, saved)
-    state_notice = (f"⚠️ state.json rusak ({reason}). {saved}. "
-                    "Sinyal pada candle berjalan mungkin terkirim ulang.")
+    effect = ("Pengiriman sinyal ditahan sampai diperbaiki dan bot di-restart." if state_locked
+              else "Sinyal pada candle berjalan mungkin terkirim ulang.")
+    state_notice = f"⚠️ state.json rusak ({reason}). {saved}. {effect}"
     return state
 
 
@@ -446,23 +458,34 @@ def scan(universe, state, journal=None):
         title = (f"#{rank} " if rank else "") + f"{symbol[:-4]}/USDT | TF {interval.upper()}"
         armed = state.get(key + ":arm") if EXIT_ALERT else None
 
-        if value < threshold:
-            if rank and state.get(key) != candle:
-                entries.append((key, candle,
-                                f"{title}\nRSI {RSI_PERIOD}: {value:.2f} (di bawah {threshold:g})\n"
-                                f"Harga: {fmt_price(price)} USDT",
-                                (symbol, interval, "oversold", value, price)))
-        # Keluar: candle yang close SETELAH sinyal oversold berada di atas batas lagi
-        elif (armed and closed_value is not None and closed_candle >= armed
-              and closed_value >= threshold):
+        # Keluar dinilai dari candle yang close SETELAH sinyal oversold, tidak bergantung
+        # pada candle berjalan (yang bisa saja sudah oversold lagi)
+        if (armed and closed_value is not None and closed_candle >= armed
+                and closed_value >= threshold):
+            note = (f"\nCandle berjalan sudah di bawah {threshold:g} lagi ({value:.2f})"
+                    if value < threshold else "")
             exits.append((key, candle,
                           f"{title}\nRSI {RSI_PERIOD} saat close: {closed_value:.2f} "
-                          f"(kembali ke {threshold:g} atau lebih)\nHarga: {fmt_price(price)} USDT",
+                          f"(kembali ke {threshold:g} atau lebih){note}\n"
+                          f"Harga: {fmt_price(price)} USDT",
                           (symbol, interval, "keluar", closed_value, price)))
+        if rank and value < threshold and state.get(key) != candle:
+            entries.append((key, candle,
+                            f"{title}\nRSI {RSI_PERIOD}: {value:.2f} (di bawah {threshold:g})\n"
+                            f"Harga: {fmt_price(price)} USDT",
+                            (symbol, interval, "oversold", value, price)))
+
+    broken = streak >= MAX_FAILS or failed * 2 > len(jobs)
+    problem = f"scan Binance gagal ({last_error})" if broken else None
+    found = len(entries) + len(exits)
+    if state_locked:  # tanpa state tersimpan, sinyal akan terkirim ulang setelah restart
+        if found:
+            log.error("%s sinyal ditahan karena state.json terkunci", found)
+        return found, 0, problem
 
     sent = 0
-    for kind, header, items in (("oversold", "🔻 RSI OVERSOLD", entries),
-                                ("keluar", "🔺 KELUAR DARI OVERSOLD", exits)):
+    for kind, header, items in (("keluar", "🔺 KELUAR DARI OVERSOLD", exits),
+                                ("oversold", "🔻 RSI OVERSOLD", entries)):
         for i in range(0, len(items), 15):  # jaga di bawah 4096 karakter per pesan
             batch = items[i:i + 15]
             if not send_telegram(header + "\n\n" + "\n\n".join(a[2] for a in batch)):
@@ -475,15 +498,24 @@ def scan(universe, state, journal=None):
                 else:
                     state.pop(key + ":arm", None)
                 if journal:
-                    journal.add(*record)
-            save_state(state)
+                    state.setdefault(OUTBOX, []).append(journal.make_row(*record))
             if journal:
-                journal.save()
+                del state[OUTBOX][:-OUTBOX_LIMIT]
+            save_state(state)  # penanda terkirim dan antrean catatan tersimpan sekaligus
+            flush_outbox(state, journal)
             sent += len(batch)
 
-    broken = streak >= MAX_FAILS or failed * 2 > len(jobs)
-    found = len(entries) + len(exits)
-    return found, sent, f"scan Binance gagal ({last_error})" if broken else None
+    return found, sent, problem
+
+
+def flush_outbox(state, journal):
+    """Pindahkan antrean di state.json ke signals.csv; hapus hanya setelah CSV tersimpan."""
+    if not journal or not state.get(OUTBOX):
+        return
+    journal.merge(state[OUTBOX])
+    if journal.save():
+        del state[OUTBOX]
+        save_state(state)
 
 
 # ---------------------------------------------------------------- Catatan hasil sinyal
@@ -497,7 +529,7 @@ def valid_row(row):
     try:
         return (set(row) == set(LOG_FIELDS) and None not in row.values()
                 and float(row["ts"]) > 0 and float(row["harga"]) > 0)
-    except ValueError:
+    except (ValueError, TypeError):
         return False
 
 
@@ -533,13 +565,24 @@ class SignalLog:
             self.locked, self.ok = True, False
             log.error("%s rusak dan gagal dicadangkan, dibiarkan: %s", path, e)
 
-    def add(self, symbol, interval, kind, value, price):
+    @staticmethod
+    def make_row(symbol, interval, kind, value, price):
         now = time.time()
         row = dict.fromkeys(LOG_FIELDS, "")
         row.update(ts=str(int(now)), waktu=clock_text(now), pair=symbol, tf=interval,
                    jenis=kind, rsi=f"{value:.2f}", harga=fmt_price(price))
-        self.rows.append(row)
-        self.dirty = True
+        return row
+
+    def merge(self, rows):
+        """Tambahkan baris yang belum ada (aman diulang setelah restart)."""
+        def identity(r):
+            return r["ts"], r["pair"], r["tf"], r["jenis"]
+        known = {identity(r) for r in self.rows}
+        for row in rows:
+            if identity(row) not in known:
+                self.rows.append(dict(row))
+                known.add(identity(row))
+                self.dirty = True
 
     def update_outcomes(self, limit=10):
         """Isi harga setelah 4/24 jam. Dibatasi per siklus supaya tetap ringan."""
@@ -573,8 +616,11 @@ class SignalLog:
                 self.dirty = True
 
     def save(self):
-        if self.locked or not self.dirty:
-            return
+        """True jika semua baris sudah ada di disk."""
+        if self.locked:
+            return False
+        if not self.dirty:
+            return True
         try:
             tmp = self.path.with_suffix(".tmp-csv")
             with open(tmp, "w", newline="", encoding="utf-8") as f:
@@ -585,9 +631,11 @@ class SignalLog:
                 os.fsync(f.fileno())
             tmp.replace(self.path)
             self.dirty, self.ok = False, True
+            return True
         except OSError as e:
             self.ok = False
             log.error("Tidak bisa menulis %s: %s", self.path, e)
+            return False
 
 
 def summarize(rows):
@@ -740,11 +788,14 @@ def run():
         elif not problem and started - last_ranking_ok > max(3600, 3 * RANKING_INTERVAL):
             problem = f"ranking tidak diperbarui ({ranking_error})"
         if journal:
+            flush_outbox(state, journal)  # pulihkan catatan yang belum sempat tersimpan
             journal.update_outcomes()
             journal.save()
         journal_ok = journal.ok if journal else True
         local_problem = (None if state_ok else "state.json tidak bisa dibaca/ditulis") or (
             None if journal_ok else "signals.csv tidak bisa dibaca/ditulis")
+        if state_locked:
+            local_problem = "state.json terkunci, pengiriman sinyal ditahan"
         health.update(problem or local_problem)
         report_delivery()
         write_status(problem, pending, journal_ok)
